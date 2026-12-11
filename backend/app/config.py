@@ -81,6 +81,7 @@ class Settings:
             )
         self.UPLOAD_DIR = _required_env("UPLOAD_DIR")
         self.MAX_FILE_SIZE_MB = _required_int("MAX_FILE_SIZE_MB", minimum=1)
+        self.ARCHIVE_LIMIT_ENTRIES = _required_int("ARCHIVE_LIMIT_ENTRIES", minimum=1)
         self.ALLOWED_EXTENSIONS = {
             item.lower().lstrip(".") for item in _required_csv("ALLOWED_EXTENSIONS")
         }
