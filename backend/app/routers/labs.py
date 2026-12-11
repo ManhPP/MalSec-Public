@@ -885,6 +885,21 @@ def get_or_create_vm_session(
     result = {"status": "ready", "vms": sessions}
     return result
 
+def _require_student_lab_membership(db: Session, lab: Lab, current_user: User) -> None:
+    if current_user.role != "student":
+        return
+
+    belongs = db.query(Class).filter(
+        Class.id == lab.class_id,
+        Class.users.any(id=current_user.id),
+    ).first()
+    if belongs is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Bạn không thuộc lớp học phần chứa bài lab này",
+        )
+
+
 @router.post("/{lab_id}/vm-rollback")
 def rollback_vm_session(
     lab_id: int,
@@ -896,6 +911,8 @@ def rollback_vm_session(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     configuration = next((item for item in lab.vms if item.id == lab_vm_id), None)
     if configuration is None:
         raise HTTPException(status_code=404, detail="Cấu hình máy không thuộc bài lab")
@@ -927,6 +944,8 @@ def take_vm_screenshot(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="Bài lab này không kích hoạt máy ảo")
 
@@ -973,6 +992,8 @@ def submit_exam_from_vm(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="This lab does not have a virtual machine enabled")
 
