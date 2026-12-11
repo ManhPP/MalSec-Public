@@ -146,6 +146,8 @@ def save_draft(
         )
 
     answers = payload.get("answers", {})
+    if not isinstance(answers, dict):
+        raise HTTPException(status_code=400, detail="Dữ liệu answers không hợp lệ")
 
     # Trường kiểu file chỉ được cập nhật qua API upload/xóa tệp
     answers = _sync_file_answers(lab, answers, submission.file_attachments if submission else [])

@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, field_validator
 from typing import List, Dict, Any, Optional, Literal
 from datetime import datetime
 from app.config import settings
@@ -294,6 +294,12 @@ class SubmissionOut(BaseModel):
     is_plagiarized: bool
     plagiarism_score: float
     plagiarism_details: Optional[List[Dict[str, Any]]] = []
+
+    @field_validator("answers", mode="before")
+    @classmethod
+    def _coerce_answers(cls, value):
+        # Dữ liệu cũ có thể bị lưu sai kiểu (list/chuỗi); trả về dict rỗng thay vì lỗi 500
+        return value if isinstance(value, dict) else {}
 
     class Config:
         from_attributes = True
