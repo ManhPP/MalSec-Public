@@ -637,6 +637,22 @@ def get_lab_extension_requests(
         ExtensionRequest.lab_id == lab_id
     ).order_by(ExtensionRequest.created_at.desc()).all()
 
+def _validate_granted_deadline(lab: Lab, granted_deadline: Optional[datetime]) -> Optional[datetime]:
+    """Kiểm tra hạn gia hạn do giảng viên cấp: phải ở tương lai và sau hạn gốc của bài lab.
+    Trả về datetime offset-naive (hoặc None nếu không cung cấp)."""
+    if granted_deadline is None:
+        return None
+    if granted_deadline.tzinfo is not None:
+        granted_deadline = granted_deadline.replace(tzinfo=None)
+    if granted_deadline <= datetime.now():
+        raise HTTPException(status_code=400, detail="Hạn gia hạn phải là một thời điểm trong tương lai")
+    base_deadline = lab.deadline
+    if base_deadline is not None and base_deadline.tzinfo is not None:
+        base_deadline = base_deadline.replace(tzinfo=None)
+    if base_deadline is not None and granted_deadline <= base_deadline:
+        raise HTTPException(status_code=400, detail="Hạn gia hạn phải sau hạn nộp gốc của bài lab")
+    return granted_deadline
+
 @router.post("/extension-requests/{request_id}/respond", response_model=Dict[str, Any])
 def respond_extension_request(
     request_id: int,
@@ -663,17 +679,23 @@ def respond_extension_request(
     if not student:
         raise HTTPException(status_code=404, detail="Không tìm thấy sinh viên của yêu cầu này")
 
+    # Chỉ xử lý yêu cầu đang chờ duyệt; yêu cầu đã duyệt/từ chối không được xử lý lại
+    if ext_req.status != "pending":
+        raise HTTPException(status_code=400, detail="Yêu cầu gia hạn này đã được xử lý trước đó")
+
+    granted_deadline = None
+    if payload.status == "approved":
+        granted_deadline = _validate_granted_deadline(lab, payload.granted_deadline)
+
     ext_req.status = payload.status
     ext_req.response_note = payload.response_note
     ext_req.responded_at = datetime.now()
 
     if payload.status == "approved":
-        new_deadline = payload.granted_deadline
+        new_deadline = granted_deadline
         if not new_deadline:
             # Mặc định gia hạn thêm 24 giờ nếu không cung cấp mốc giờ cụ thể
             new_deadline = datetime.now() + timedelta(days=1)
-        elif new_deadline.tzinfo is not None:
-            new_deadline = new_deadline.replace(tzinfo=None)
 
         ext_req.granted_deadline = new_deadline
         
@@ -720,6 +742,10 @@ def batch_respond_extension_requests(
         if not class_exists or current_user not in class_exists.users:
             raise HTTPException(status_code=403, detail="You do not manage the class containing this lab assignment")
 
+    validated_deadline = None
+    if payload.status == "approved":
+        validated_deadline = _validate_granted_deadline(lab, payload.granted_deadline)
+
     # Tìm các requests cần xử lý
     query = db.query(ExtensionRequest).options(joinedload(ExtensionRequest.student)).filter(
         ExtensionRequest.lab_id == lab_id,
@@ -737,12 +763,10 @@ def batch_respond_extension_requests(
         }
 
     now = datetime.now()
-    new_deadline = payload.granted_deadline
+    new_deadline = validated_deadline
     if payload.status == "approved":
         if not new_deadline:
             new_deadline = now + timedelta(days=1)
-        elif new_deadline.tzinfo is not None:
-            new_deadline = new_deadline.replace(tzinfo=None)
 
     current_exts = dict(lab.individual_extensions or {})
     processed_usernames = []
