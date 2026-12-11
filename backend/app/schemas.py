@@ -299,7 +299,8 @@ class SubmissionOut(BaseModel):
         from_attributes = True
 
 class GradeSubmissionSchema(BaseModel):
-    score: float
+    # Thang điểm 0 - 10 (không chấp nhận NaN/Infinity)
+    score: float = Field(..., ge=0, le=10, allow_inf_nan=False)
     comment: Optional[str] = None
     request_resubmit: Optional[bool] = False
 
