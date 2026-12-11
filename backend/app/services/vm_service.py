@@ -844,7 +844,26 @@ def list_lab_vms(lab_id: int, students: List[Any]) -> List[Dict[str, Any]]:
 
     return vm_list
 
-def control_student_vm(vmid: int, action: str) -> Dict[str, Any]:
+def control_lab_student_vm(
+    vmid: int,
+    action: str,
+    *,
+    lab_id: int,
+    lab_vm_ids: list[int],
+    student_usernames: list[str],
+) -> Dict[str, Any]:
+    """Limit VM control to the lab configurations and students in its class."""
+    allowed_vm_names = {
+        _student_vm_name(username, lab_id, lab_vm_id)
+        for username in student_usernames
+        for lab_vm_id in lab_vm_ids
+    }
+    return control_student_vm(vmid, action, allowed_vm_names=allowed_vm_names)
+
+
+def control_student_vm(
+    vmid: int, action: str, *, allowed_vm_names: set[str] | None = None
+) -> Dict[str, Any]:
     """Bật / Tắt / Xóa sạch máy ảo sinh viên trên Proxmox"""
     # Chỉ cho phép thao tác trong dải VMID dành riêng cho sinh viên.
     if not (settings.STUDENT_VMID_MIN <= vmid <= settings.STUDENT_VMID_MAX):
@@ -869,6 +888,14 @@ def control_student_vm(vmid: int, action: str) -> Dict[str, Any]:
             return {"success": False, "message": "Hành động không hợp lệ"}
         resources = proxmox.cluster.resources.get(type="vm")
         vm = next((item for item in resources if int(item.get("vmid", -1)) == vmid), None)
+        if allowed_vm_names is not None and (
+            vm is None or vm.get("name") not in allowed_vm_names
+        ):
+            return {
+                "success": False,
+                "status_code": 404,
+                "message": "Không tìm thấy máy ảo thuộc bài lab này",
+            }
         if vm is None:
             logger.warning(f"[VM_ORCHESTRATION] VM {vmid} not found for action {action}")
             return {"success": False, "message": f"Không tìm thấy máy ảo sinh viên {vmid}"}

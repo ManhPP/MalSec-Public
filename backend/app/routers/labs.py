@@ -1186,11 +1186,17 @@ def control_lab_vm(
             )
         )
 
-    from app.services.vm_service import control_student_vm
+    from app.services.vm_service import control_lab_student_vm
 
-    result = control_student_vm(vmid, action)
+    result = control_lab_student_vm(
+        vmid,
+        action,
+        lab_id=lab.id,
+        lab_vm_ids=[configuration.id for configuration in lab.vms],
+        student_usernames=[user.username for user in lab.class_.users if user.role == "student"],
+    )
     if not result["success"]:
-        raise HTTPException(status_code=500, detail=result["message"])
+        raise HTTPException(status_code=result.get("status_code", 500), detail=result["message"])
 
     # Audit log
     log = AuditLog(
