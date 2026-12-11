@@ -110,6 +110,14 @@ def _find_missing_required_fields(lab: Lab, submission: Submission) -> List[str]
             missing.append(str(field.get("label") or field_id))
     return missing
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+def _csv_safe(value: Any) -> Any:
+    """Trung hòa ô CSV có thể bị Excel/LibreOffice hiểu là công thức (CSV/Formula Injection)."""
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
 @router.post("/lab/{lab_id}/draft", response_model=SubmissionOut)
 def save_draft(
     lab_id: int,
@@ -612,13 +620,13 @@ def export_grades_csv(
     writer = csv.writer(f)
     
     # Viết tiêu đề
-    writer.writerow([f"BẢNG ĐIỂM BÀI TẬP LAB: {lab.title.upper()}"])
+    writer.writerow([_csv_safe(f"BẢNG ĐIỂM BÀI TẬP LAB: {lab.title.upper()}")])
     writer.writerow(["MSSV", "Họ và Tên", "Trạng thái", "Điểm phạt muộn (%)", "Điểm số cuối cùng", "Giảng viên nhận xét", "Thời gian nộp"])
     
     for sub in submissions:
         student = db.query(User).filter(User.id == sub.student_id).first()
         if student:
-            writer.writerow([
+            writer.writerow([_csv_safe(cell) for cell in [
                 student.username,
                 student.full_name,
                 sub.status,
@@ -626,7 +634,7 @@ def export_grades_csv(
                 sub.score if sub.score is not None else "Chưa chấm",
                 sub.comment or "",
                 sub.submitted_at.isoformat() if sub.submitted_at else ""
-            ])
+            ]])
 
     f.seek(0)
     csv_content = f.getvalue()
