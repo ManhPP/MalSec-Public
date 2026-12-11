@@ -65,6 +65,51 @@ def _get_student_lab_deadline(lab: Lab, username: str) -> datetime:
             pass
     return deadline
 
+def _attachment_field_ids(attachments) -> set:
+    """Tập field_id đang có ít nhất một tệp đính kèm."""
+    return {a.get("field_id") for a in (attachments or []) if a.get("field_id")}
+
+def _sync_file_answers(lab: Lab, answers: Dict[str, Any], attachments) -> Dict[str, Any]:
+    """Giá trị của các trường kiểu file trong answers luôn lấy từ file_attachments thực tế,
+    không lấy từ dữ liệu client gửi lên (giữ answers và file_attachments khớp nhau)."""
+    synced = dict(answers or {})
+    for field in (lab.form_fields or []):
+        if field.get("type") != "file":
+            continue
+        field_id = field.get("id")
+        names = [
+            a.get("original_filename") for a in (attachments or [])
+            if a.get("field_id") == field_id
+        ]
+        if names:
+            synced[field_id] = ", ".join(names)
+        else:
+            synced.pop(field_id, None)
+    return synced
+
+def _find_missing_required_fields(lab: Lab, submission: Submission) -> List[str]:
+    """Kiểm tra phía server các trường bắt buộc (required) của form bài lab.
+    - Trường text/textarea/select: phải có giá trị khác rỗng.
+    - Trường file: phải có ít nhất một tệp trong file_attachments cùng field_id."""
+    answers = submission.answers or {}
+    attached = _attachment_field_ids(submission.file_attachments)
+    missing = []
+    for field in (lab.form_fields or []):
+        if not field.get("required"):
+            continue
+        field_id = field.get("id")
+        if field.get("type") == "file":
+            ok = field_id in attached
+        else:
+            value = answers.get(field_id)
+            if isinstance(value, (list, tuple, set, dict)):
+                ok = len(value) > 0
+            else:
+                ok = value is not None and str(value).strip() != ""
+        if not ok:
+            missing.append(str(field.get("label") or field_id))
+    return missing
+
 @router.post("/lab/{lab_id}/draft", response_model=SubmissionOut)
 def save_draft(
     lab_id: int,
@@ -93,6 +138,9 @@ def save_draft(
         )
 
     answers = payload.get("answers", {})
+
+    # Trường kiểu file chỉ được cập nhật qua API upload/xóa tệp
+    answers = _sync_file_answers(lab, answers, submission.file_attachments if submission else [])
 
     if not submission:
         submission = Submission(
@@ -305,6 +353,14 @@ def submit_lab(
         raise HTTPException(
             status_code=400, 
             detail="Bài lab đã hết hạn nộp! Vui lòng gửi yêu cầu gia hạn tới giảng viên để được phép nộp bài."
+        )
+
+    # Kiểm tra phía server các câu hỏi bắt buộc (không chỉ dựa vào kiểm tra ở frontend)
+    missing_fields = _find_missing_required_fields(lab, submission)
+    if missing_fields:
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng trả lời đầy đủ các câu hỏi bắt buộc trước khi nộp bài. Còn thiếu: " + ", ".join(missing_fields)
         )
 
     late_penalty = 0.0
