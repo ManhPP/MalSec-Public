@@ -3,6 +3,13 @@ import time
 import hmac
 import hashlib
 import base64
+import io
+import os
+import subprocess
+from contextlib import nullcontext
+from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
+from zipfile import ZipFile
 import urllib.parse
 import ipaddress
 import socket
@@ -65,6 +72,49 @@ def get_pve_client() -> Optional['ProxmoxAPI']:
 
 class VMProvisionError(RuntimeError):
     """Raised when Proxmox creates no usable student VM."""
+
+
+def _workspace_archive(student_username: str, lab_id: int) -> Path:
+    if any(char in student_username for char in ("/", "\\", ":", "\0")):
+        raise VMProvisionError("Invalid username for Exam_Workspace storage")
+    return Path(settings.UPLOAD_DIR) / "exam_workspaces" / f"lab_{lab_id}" / f"student_{student_username}_workspace.zip"
+
+
+def _workspace_pending(path: Path, lab_vm_id: int | None = None) -> str | None:
+    try:
+        machine_id, _, phase = path.read_text(encoding="ascii").partition(":")
+    except FileNotFoundError:
+        return None
+    if (not machine_id.isdecimal() or phase not in {"deleting", "restore", "initialize"}
+            or (lab_vm_id is not None and machine_id != str(lab_vm_id))):
+        raise VMProvisionError("Exam_Workspace recovery does not match this VM configuration")
+    return phase
+
+
+def _save_workspace_file(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _workspace_zip_has_files(content: bytes) -> bool:
+    with ZipFile(io.BytesIO(content)) as archive:
+        for name in archive.namelist():
+            path = PureWindowsPath(name)
+            if path.anchor or ".." in path.parts or any(":" in part for part in path.parts):
+                raise VMProvisionError("Exam_Workspace ZIP contains an invalid path")
+        if archive.testzip() is not None:
+            raise VMProvisionError("Exam_Workspace ZIP is damaged")
+        return any(not entry.is_dir() for entry in archive.infolist())
 
 
 def _student_resource_name(student_username: str, prefix: str) -> str:
@@ -386,6 +436,18 @@ def provision_student_vm(
     with lock:
         try:
             resources = proxmox.cluster.resources.get(type="vm")
+            exam_vm_id = next(
+                (config["lab_vm_id"] for config in vm_configs if is_exam_mode and config["is_exam_submission_vm"]),
+                None,
+            )
+            pending = _workspace_archive(student_username, lab_id).with_suffix(".pending") if exam_vm_id is not None else None
+            phase = _workspace_pending(pending, exam_vm_id) if pending is not None else None
+            if phase == "deleting":
+                # The old VM must be gone before any replacement can be created.
+                if _find_student_vm(resources, student_username, lab_id, exam_vm_id):
+                    raise VMProvisionError("Exam VM rollback is incomplete. Retry the rollback first.")
+                phase = "restore"
+                _save_workspace_file(pending, f"{exam_vm_id}:{phase}".encode("ascii"))
             missing = []
             allocation_resources = list(resources)
             for config in vm_configs:
@@ -491,6 +553,11 @@ def provision_student_vm(
                 status = proxmox.nodes(node).qemu(new_vmid).status.current.get()
                 boot_start = time.perf_counter()
                 is_already_running = status.get("status") == "running"
+                restore_workspace = pending is not None and config["lab_vm_id"] == exam_vm_id
+                if restore_workspace and phase is None and not is_already_running:
+                    # Persist the pending restore before boot so a warm retry cannot skip it.
+                    phase = "initialize"
+                    _save_workspace_file(pending, f"{exam_vm_id}:{phase}".encode("ascii"))
                 if not is_already_running:
                     hw_updates = {}
                     if cpu_cores and cpu_cores > 0:
@@ -513,11 +580,10 @@ def provision_student_vm(
                         print(f"[+] Waiting {settings.VM_BOOT_WAIT_SECONDS}s for guest VM {new_vmid} "
                               "to finish booting...", flush=True)
                         time.sleep(settings.VM_BOOT_WAIT_SECONDS)
-                    if is_exam_mode and config["is_exam_submission_vm"]:
-                        try:
-                            restore_vm_workspace(new_vmid, student_username, lab_id)
-                        except Exception as ws_err:
-                            logger.warning(f"[EXAM_WORKSPACE] Workspace restore skipped/failed on VM {new_vmid}: {ws_err}")
+                if restore_workspace and phase is not None:
+                    if not restore_vm_workspace(new_vmid, student_username, lab_id, backup_required=phase == "restore"):
+                        raise VMProvisionError("Could not restore Exam_Workspace. Retry connecting to the VM.")
+                    pending.unlink()
                 if protocol.lower() == "rdp" or port == 3389:
                     _ensure_fakenet_rdp_whitelist(proxmox, node, new_vmid)
                 logger.info(f"[VM_ORCHESTRATION] VM_ONLINE | User: {student_username} | VMID: {new_vmid} | "
@@ -703,47 +769,59 @@ def rollback_student_vm(student_username: str, lab_id: int, lab_vm_id: int, is_e
         raise VMProvisionError("Cannot connect to the Proxmox API")
 
     try:
-        resources = proxmox.cluster.resources.get(type="vm")
-        matching_vms = _find_all_student_vms(resources, student_username, lab_id)
-        expected_name = _student_vm_name(student_username, lab_id, lab_vm_id)
-        matching_vms = [vm for vm in matching_vms if vm.get("name") == expected_name]
-        if not matching_vms:
-            return True
+        with (_get_provision_lock(student_username, lab_id) if is_exam_mode else nullcontext()):
+            resources = proxmox.cluster.resources.get(type="vm")
+            matching_vms = _find_all_student_vms(resources, student_username, lab_id)
+            expected_name = _student_vm_name(student_username, lab_id, lab_vm_id)
+            matching_vms = [vm for vm in matching_vms if vm.get("name") == expected_name]
+            if is_exam_mode and len(matching_vms) > 1:
+                raise VMProvisionError("Multiple exam VMs match this configuration")
 
-        for vm in matching_vms:
-            target_vmid = int(vm["vmid"])
-            # Security guard: never operate outside student VMID boundary
-            if not (settings.STUDENT_VMID_MIN <= target_vmid <= settings.STUDENT_VMID_MAX):
-                logger.error(
-                    f"[SECURITY_ALERT] Target VMID {target_vmid} ({vm.get('name')}) is OUTSIDE "
-                    f"student boundary [{settings.STUDENT_VMID_MIN}, {settings.STUDENT_VMID_MAX}]. Skipped."
-                )
-                continue
-
-            try:
-                node = vm["node"]
-                status = proxmox.nodes(node).qemu(target_vmid).status.current.get()
-                if status.get("status") == "running":
-                    # Tự động sao lưu Exam_Workspace trước khi xóa máy ảo để không mất bài làm (nếu là bài thi)
+            for vm in matching_vms:
+                target_vmid = int(vm["vmid"])
+                # Security guard: never operate outside student VMID boundary
+                if not (settings.STUDENT_VMID_MIN <= target_vmid <= settings.STUDENT_VMID_MAX):
                     if is_exam_mode:
-                        try:
-                            backup_vm_workspace(target_vmid, student_username, lab_id)
-                            logger.info(f"[EXAM_WORKSPACE] Auto-backed up workspace for {student_username} before rollback on VM {target_vmid}")
-                        except Exception as ws_err:
-                            logger.warning(f"[EXAM_WORKSPACE] Auto-backup failed before rollback on VM {target_vmid}: {ws_err}")
+                        raise VMProvisionError("Exam VM is outside the student VMID range")
+                    logger.error(
+                        f"[SECURITY_ALERT] Target VMID {target_vmid} ({vm.get('name')}) is OUTSIDE "
+                        f"student boundary [{settings.STUDENT_VMID_MIN}, {settings.STUDENT_VMID_MAX}]. Skipped."
+                    )
+                    continue
 
-                    print(f"[+] Stopping VM {target_vmid} for rollback...", flush=True)
-                    stop_upid = proxmox.nodes(node).qemu(target_vmid).status.stop.post()
-                    _wait_for_pve_task(proxmox, node, stop_upid, f"stopping VM {target_vmid}")
+                try:
+                    node = vm["node"]
+                    target = proxmox.nodes(node).qemu(target_vmid)
+                    status = target.status.current.get().get("status")
+                    if is_exam_mode:
+                        archive = _workspace_archive(student_username, lab_id)
+                        pending = archive.with_suffix(".pending")
+                        phase = _workspace_pending(pending, lab_vm_id)
+                        if phase in {"restore", "initialize"}:
+                            raise VMProvisionError("Finish Exam_Workspace recovery before rolling back again")
+                        if status == "running":
+                            backup_vm_workspace(target_vmid, student_username, lab_id, for_rollback=True)
+                            _save_workspace_file(pending, f"{lab_vm_id}:deleting".encode("ascii"))
+                        elif status == "stopped" and phase == "deleting":
+                            # A previous attempt stopped this VM after saving its backup.
+                            _workspace_zip_has_files(archive.read_bytes())
+                        else:
+                            raise VMProvisionError("Cannot verify an Exam_Workspace backup for this VM")
 
-                print(f"[+] Destroying VM {target_vmid} for rollback...", flush=True)
-                destroy_upid = proxmox.nodes(node).qemu(target_vmid).delete(purge=1)
-                _wait_for_pve_task(proxmox, node, destroy_upid, f"destroying VM {target_vmid}")
-                logger.info(f"[VM_ORCHESTRATION] ROLLBACK | User: {student_username} | LabID: {lab_id} | Purged VMID: {target_vmid}")
-                print(f"[+] VM {target_vmid} purged successfully from Proxmox!", flush=True)
-            except Exception as single_err:
-                logger.warning(f"Could not purge VM {target_vmid} during rollback: {single_err}")
+                    if status == "running":
+                        print(f"[+] Stopping VM {target_vmid} for rollback...", flush=True)
+                        stop_upid = target.status.stop.post()
+                        _wait_for_pve_task(proxmox, node, stop_upid, f"stopping VM {target_vmid}")
 
+                    print(f"[+] Destroying VM {target_vmid} for rollback...", flush=True)
+                    destroy_upid = target.delete(purge=1)
+                    _wait_for_pve_task(proxmox, node, destroy_upid, f"destroying VM {target_vmid}")
+                    logger.info(f"[VM_ORCHESTRATION] ROLLBACK | User: {student_username} | LabID: {lab_id} | Purged VMID: {target_vmid}")
+                    print(f"[+] VM {target_vmid} purged successfully from Proxmox!", flush=True)
+                except Exception as single_err:
+                    if is_exam_mode:
+                        raise
+                    logger.warning(f"Could not purge VM {target_vmid} during rollback: {single_err}")
         return True
     except VMProvisionError:
         raise
@@ -1094,124 +1172,110 @@ $dest = Join-Path $desk '{filename}'
         raise RuntimeError(f"Lỗi ghi ảnh vào máy ảo: {str(exc)}")
 
 
-def backup_vm_workspace(vmid: int, student_username: str, lab_id: int) -> Optional[str]:
-    """
-    Sao lưu toàn bộ thư mục C:\\Users\\<Student>\\Desktop\\Exam_Workspace từ VM về server MalSec.
-    Dùng khi sinh viên bấm Rollback VM hoặc nộp bài thi.
-    Một archive chung cho sinh viên/bài lab, lấy từ máy nộp bài được chỉ định.
-    Trả về đường dẫn file zip trên server nếu có dữ liệu bài làm, hoặc None nếu rỗng.
-    """
-    import os
-    import json
-    import base64
-    import subprocess
+def _run_workspace_script(vmid: int, script: str, script_input: str = "") -> str:
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    command = [
+        "ssh", "-i", getattr(settings, "PVE_SSH_KEY", "/root/.ssh/id_pve_sync"),
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10",
+        f"root@{_vm_ssh_host(vmid)}",
+        f"qm guest exec {vmid} --pass-stdin 1 powershell -- -NoProfile -EncodedCommand {encoded}",
+    ]
+    result = subprocess.run(command, input=script_input, capture_output=True, text=True, timeout=40, check=True)
+    data = json.loads(result.stdout)
+    if data.get("exited") != 1 or data.get("exitcode") != 0 or data.get("out-truncated"):
+        raise VMProvisionError(f"Guest workspace command failed on VM {vmid}")
+    return data.get("out-data", "").strip()
 
-    ps_script = """
+
+_WORKSPACE_PS = r"""
+$ErrorActionPreference = 'Stop'
 $u = (Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty UserName)
-if ($u -and $u -match '\\\\(.+)') { $name = $matches[1] } else { $name = 'admin' }
-$desk = Join-Path 'C:\\Users' (Join-Path $name 'Desktop')
-if (-not (Test-Path -LiteralPath $desk)) { $desk = 'C:\\Users\\admin\\Desktop' }
+if ($u -and $u -match '\\(.+)') { $name = $matches[1] } else { $name = 'admin' }
+$desk = Join-Path 'C:\Users' (Join-Path $name 'Desktop')
+if (-not (Test-Path -LiteralPath $desk)) { $desk = 'C:\Users\admin\Desktop' }
 $ws = Join-Path $desk 'Exam_Workspace'
-if (Test-Path -LiteralPath $ws) {
-    $files = Get-ChildItem -LiteralPath $ws -Recurse -File | Where-Object { $_.Name -notin @('Instructions.txt', 'HuongDan_NopBai.txt') }
-    if ($files -and $files.Count -gt 0) {
-        $zipPath = "C:\\Windows\\Temp\\ws_backup_$((Get-Date).Ticks).zip"
+"""
+
+
+def backup_vm_workspace(vmid: int, student_username: str, lab_id: int, *, for_rollback: bool = False) -> Optional[str]:
+    """Save the exam workspace ZIP. Rollback requires a verified backup, even when empty."""
+    ps_script = _WORKSPACE_PS + r"""
+if (-not (Test-Path -LiteralPath $ws -PathType Container)) {
+    if ($createMissing) { New-Item -ItemType Directory -Path $ws -Force | Out-Null }
+    Write-Output "NO_WORKSPACE"
+    exit
+}
+$entries = Get-ChildItem -LiteralPath $ws -Force -Recurse
+if (((Get-Item -LiteralPath $ws -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    ($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
+    throw 'Exam_Workspace contains a link or junction'
+}
+$files = $entries | Where-Object {
+    -not $_.PSIsContainer -and
+    ($_.DirectoryName -ne $ws -or $_.Name -notin @('Instructions.txt', 'HuongDan_NopBai.txt'))
+}
+if ($files) {
+    $zipPath = "C:\Windows\Temp\ws_backup_$((Get-Date).Ticks).zip"
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($ws, $zipPath)
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($zipPath))
+    } finally {
         if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-        Compress-Archive -Path "$ws\\*" -DestinationPath $zipPath -Force
-        if (Test-Path -LiteralPath $zipPath) {
-            $bytes = [System.IO.File]::ReadAllBytes($zipPath)
-            Remove-Item -LiteralPath $zipPath -Force
-            [System.Convert]::ToBase64String($bytes)
-        } else {
-            Write-Output "ZIP_FAILED"
-        }
-    } else {
-        Write-Output "EMPTY_WORKSPACE"
     }
 } else {
-    New-Item -ItemType Directory -Path $ws -Force | Out-Null
-    Write-Output "NO_WORKSPACE"
+    Write-Output "EMPTY_WORKSPACE"
 }
 """
-    ps_b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-    pve_exec_cmd = f"qm guest exec {vmid} --pass-stdin 1 powershell -- -NoProfile -EncodedCommand {ps_b64}"
+    create_missing = "$false" if for_rollback else "$true"
+    # Rollback already holds the lock. Submission must not replace a backup awaiting restore.
+    lock = nullcontext() if for_rollback else _get_provision_lock(student_username, lab_id)
     try:
-        node_ip = _vm_ssh_host(vmid)
-        remote_ssh = [
-            "ssh", "-i", getattr(settings, "PVE_SSH_KEY", "/root/.ssh/id_pve_sync"),
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=10",
-            f"root@{node_ip}",
-            pve_exec_cmd
-        ]
-        res = subprocess.run(remote_ssh, input="", capture_output=True, text=True, timeout=40)
-        out_raw = res.stdout.strip()
-        data = json.loads(out_raw) if out_raw.startswith("{") else {}
-        out_data = data.get("out-data", "").strip()
-
-        if not out_data or out_data in ("EMPTY_WORKSPACE", "NO_WORKSPACE", "ZIP_FAILED"):
-            logger.info(f"[EXAM_WORKSPACE] VM {vmid} workspace status: {out_data or 'empty'}")
-            return None
-
-        # out_data chứa chuỗi base64 của file zip
-        zip_bytes = base64.b64decode(out_data)
-        if len(zip_bytes) < 50:
-            return None
-
-        backup_dir = os.path.join(settings.UPLOAD_DIR, "exam_workspaces", f"lab_{lab_id}")
-        os.makedirs(backup_dir, exist_ok=True)
-        backup_path = os.path.join(backup_dir, f"student_{student_username}_workspace.zip")
-        with open(backup_path, "wb") as f:
-            f.write(zip_bytes)
-
-        logger.info(f"[EXAM_WORKSPACE] Successfully backed up {len(zip_bytes)} bytes for {student_username} on Lab {lab_id} to {backup_path}")
-        return backup_path
+        with lock:
+            path = _workspace_archive(student_username, lab_id)
+            if not for_rollback and _workspace_pending(path.with_suffix(".pending")) is not None:
+                raise VMProvisionError("Exam_Workspace recovery is pending")
+            output = _run_workspace_script(vmid, f"$createMissing = {create_missing}\n" + ps_script)
+            if output == "EMPTY_WORKSPACE":
+                if not for_rollback:
+                    return None
+                empty_zip = io.BytesIO()
+                with ZipFile(empty_zip, "w"):
+                    pass
+                zip_bytes = empty_zip.getvalue()
+            elif output == "NO_WORKSPACE":
+                if not for_rollback:
+                    return None
+                raise VMProvisionError("Exam_Workspace directory was not found in the guest")
+            else:
+                zip_bytes = base64.b64decode(output, validate=True)
+                if not _workspace_zip_has_files(zip_bytes):
+                    raise VMProvisionError("Guest did not produce an Exam_Workspace backup")
+            _save_workspace_file(path, zip_bytes)
+            logger.info(f"[EXAM_WORKSPACE] Saved {len(zip_bytes)} bytes from VM {vmid} to {path}")
+            return str(path)
     except Exception as e:
         logger.error(f"[EXAM_WORKSPACE] Error backing up workspace from VM {vmid}: {e}")
+        if for_rollback:
+            raise VMProvisionError("Could not back up Exam_Workspace. The VM was kept.") from e
         return None
 
 
-def restore_vm_workspace(vmid: int, student_username: str, lab_id: int) -> bool:
-    """
-    Phục hồi thư mục Exam_Workspace từ server MalSec vào VM sau khi rollback hoặc khi khởi động.
-    Nếu chưa có backup, tự động tạo sẵn thư mục Exam_Workspace trên Desktop kèm file hướng dẫn.
-    Backup chung theo sinh viên/bài lab vẫn được dùng khi đổi máy nộp bài.
-    """
-    import os
-    import json
-    import base64
-    import subprocess
-
-    backup_path = os.path.join(settings.UPLOAD_DIR, "exam_workspaces", f"lab_{lab_id}", f"student_{student_username}_workspace.zip")
-    zip_b64 = ""
-    if os.path.exists(backup_path):
-        try:
-            with open(backup_path, "rb") as f:
-                zip_b64 = base64.b64encode(f.read()).decode("ascii")
-        except Exception as read_err:
-            logger.warning(f"[EXAM_WORKSPACE] Failed to read backup file {backup_path}: {read_err}")
-
-    ps_script = """
+def restore_vm_workspace(vmid: int, student_username: str, lab_id: int, *, backup_required: bool = False) -> bool:
+    """Restore the saved ZIP, or initialize the workspace if this is an ordinary first boot."""
+    ps_script = _WORKSPACE_PS + r"""
 $b64 = [Console]::In.ReadToEnd().Trim()
-$u = (Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty UserName)
-if ($u -and $u -match '\\\\(.+)') { $name = $matches[1] } else { $name = 'admin' }
-$desk = Join-Path 'C:\\Users' (Join-Path $name 'Desktop')
-if (-not (Test-Path -LiteralPath $desk)) { $desk = 'C:\\Users\\admin\\Desktop' }
-$ws = Join-Path $desk 'Exam_Workspace'
 if (-not (Test-Path -LiteralPath $ws)) { New-Item -ItemType Directory -Path $ws -Force | Out-Null }
 
-if ($b64.Length -gt 50) {
-    $tempZip = "C:\\Windows\\Temp\\ws_restore_$((Get-Date).Ticks).zip"
+if ($b64) {
+    $tempZip = "C:\Windows\Temp\ws_restore_$((Get-Date).Ticks).zip"
     try {
         [System.IO.File]::WriteAllBytes($tempZip, [System.Convert]::FromBase64String($b64))
         Expand-Archive -LiteralPath $tempZip -DestinationPath $ws -Force
-        Remove-Item -LiteralPath $tempZip -Force
-        Write-Output "RESTORED_OK"
-    } catch {
-        Write-Output "RESTORE_ERROR: $_"
+    } finally {
+        if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }
     }
-} else {
-    Write-Output "INITIALIZED_DIR"
 }
 
 $hdPath = Join-Path $ws 'Instructions.txt'
@@ -1232,20 +1296,23 @@ IMPORTANT NOTES:
 "@
     Set-Content -LiteralPath $hdPath -Value $guide -Encoding UTF8
 }
+if ($b64) { Write-Output "RESTORED_OK" } else { Write-Output "INITIALIZED_DIR" }
 """
-    ps_b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-    pve_exec_cmd = f"qm guest exec {vmid} --pass-stdin 1 powershell -- -NoProfile -EncodedCommand {ps_b64}"
     try:
-        node_ip = _vm_ssh_host(vmid)
-        remote_ssh = [
-            "ssh", "-i", getattr(settings, "PVE_SSH_KEY", "/root/.ssh/id_pve_sync"),
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=10",
-            f"root@{node_ip}",
-            pve_exec_cmd
-        ]
-        res = subprocess.run(remote_ssh, input=zip_b64, capture_output=True, text=True, timeout=40)
-        logger.info(f"[EXAM_WORKSPACE] Restored/Initialized workspace for {student_username} on VM {vmid}. Output: {res.stdout.strip()}")
+        path = _workspace_archive(student_username, lab_id)
+        try:
+            backup = path.read_bytes()
+        except FileNotFoundError:
+            if backup_required:
+                raise VMProvisionError("Exam_Workspace backup is missing")
+            backup = None
+        zip_b64 = ""
+        if backup is not None and _workspace_zip_has_files(backup):
+            zip_b64 = base64.b64encode(backup).decode("ascii")
+        expected = "RESTORED_OK" if zip_b64 else "INITIALIZED_DIR"
+        if _run_workspace_script(vmid, ps_script, zip_b64) != expected:
+            raise VMProvisionError(f"Guest did not confirm {expected}")
+        logger.info(f"[EXAM_WORKSPACE] {expected} for {student_username} on VM {vmid}")
         return True
     except Exception as e:
         logger.error(f"[EXAM_WORKSPACE] Error restoring workspace into VM {vmid}: {e}")
