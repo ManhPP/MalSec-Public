@@ -132,12 +132,38 @@ class IsoToolService:
         return sorted(files, key=lambda x: x["filename"].lower())
 
     @staticmethod
-    def list_all_available_files() -> List[Dict[str, Any]]:
-        """Liệt kê toàn bộ file từ kho chung và tất cả không gian riêng của giảng viên (dành cho tạo lab)"""
-        cmd = (
-            f"mkdir -p '{PVE_TOOLS_DIR}/lecturers' && "
-            f"find '{PVE_TOOLS_DIR}' -maxdepth 3 -type f -printf '%P\t%s\t%TY-%Tm-%Td %TH:%TM:%TS\n'"
-        )
+    def _iso_source_scope(path: str) -> str:
+        parts = path.split("/")
+        if any(part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts):
+            raise HTTPException(status_code=422, detail="Đường dẫn nguồn ISO không hợp lệ.")
+        if parts[0] != "lecturers":
+            return "common"
+        if len(parts) < 3:
+            raise HTTPException(status_code=422, detail="Đường dẫn nguồn ISO không hợp lệ.")
+        return f"lecturer_{parts[1]}"
+
+    @staticmethod
+    def list_available_files_for(username: str, *, allow_all_private: bool = False) -> List[Dict[str, Any]]:
+        """List common files and only the private files the caller can select."""
+        root = shlex.quote(PVE_TOOLS_DIR)
+        private_root = shlex.quote(f"{PVE_TOOLS_DIR}/lecturers")
+        fmt = "%P\t%s\t%TY-%Tm-%Td %TH:%TM:%TS\n"
+        if allow_all_private:
+            scan = f"find {root} -maxdepth 3 -type f -printf {shlex.quote(fmt)}"
+        else:
+            scan = (
+                f"find {root} -maxdepth 3 -path {private_root} -prune "
+                f"-o -type f -printf {shlex.quote(fmt)}"
+            )
+            # An account name must identify its own directory without normalization.
+            if re.fullmatch(r"[A-Za-z0-9_.-]+", username) and username not in {".", ".."}:
+                own_dir = shlex.quote(f"{PVE_TOOLS_DIR}/lecturers/{username}")
+                own_fmt = shlex.quote(f"lecturers/{username}/{fmt}")
+                scan += (
+                    f" && if [ -d {own_dir} ] && [ ! -L {private_root} ]; then "
+                    f"find {own_dir} -maxdepth 1 -type f -printf {own_fmt}; fi"
+                )
+        cmd = f"if [ -d {root} ]; then {scan}; fi"
         raw_output = IsoToolService._run_pve_ssh_command(cmd)
         files = []
         for line in raw_output.splitlines():
@@ -154,13 +180,13 @@ class IsoToolService:
                 except ValueError:
                     size_bytes = 0
 
-                scope = "common"
-                filename = rel_path
-                if rel_path.startswith("lecturers/"):
-                    subparts = rel_path.split("/", 2)
-                    if len(subparts) == 3:
-                        scope = f"lecturer_{subparts[1]}"
-                        filename = subparts[2]
+                try:
+                    scope = IsoToolService._iso_source_scope(rel_path)
+                except HTTPException:
+                    continue
+                if scope not in {"common", f"lecturer_{username}"} and not allow_all_private:
+                    continue
+                filename = rel_path if scope == "common" else rel_path.split("/", 2)[2]
                 
                 files.append({
                     "filename": filename,
@@ -170,6 +196,32 @@ class IsoToolService:
                     "scope": scope
                 })
         return sorted(files, key=lambda x: (x["scope"], x["filename"].lower()))
+
+    @staticmethod
+    def _checked_iso_paths(
+        selected_files: List[str], username: str, *, allow_all_private: bool
+    ) -> List[str]:
+        paths = list(dict.fromkeys(selected_files))
+        basenames = set()
+        for path in paths:
+            scope = IsoToolService._iso_source_scope(path)
+            if scope not in {"common", f"lecturer_{username}"} and not allow_all_private:
+                raise HTTPException(status_code=403, detail="Bạn không có quyền dùng tệp riêng của giảng viên khác.")
+            basename = path.rsplit("/", 1)[-1]
+            if basename in basenames:
+                raise HTTPException(status_code=422, detail="Các tệp đã chọn có tên trùng trong ISO.")
+            basenames.add(basename)
+        return paths
+
+    @staticmethod
+    def validate_iso_selection(
+        selected_files: List[str], username: str, *, allow_all_private: bool = False
+    ) -> None:
+        paths = IsoToolService._checked_iso_paths(selected_files, username, allow_all_private=allow_all_private)
+        if paths:
+            available = IsoToolService.list_available_files_for(username, allow_all_private=allow_all_private)
+            if not set(paths).issubset({item["rel_path"] for item in available}):
+                raise HTTPException(status_code=422, detail="Một hoặc nhiều tệp đã chọn không có trong kho công cụ.")
 
     @staticmethod
     def rebuild_iso() -> None:
@@ -247,39 +299,47 @@ class IsoToolService:
         return f"lab-{lab_id}-vm-{lab_vm_id}.iso"
 
     @staticmethod
-    def build_lab_iso(lab_id: int, lab_vm_id: int, selected_files: List[str]) -> str:
-        """
-        Tạo ISO riêng lab-{lab_id}-vm-{lab_vm_id}.iso chứa các file được chỉ định.
-        Mỗi file có thể là file trong kho chung (filename) hoặc có prefix (rel_path như 'lecturers/user/filename').
-        Sử dụng symlinks tạm trên Proxmox để tiết kiệm dung lượng.
-        """
+    def build_lab_iso(
+        lab_id: int, lab_vm_id: int, selected_files: List[str], *,
+        username: str = "", allow_all_private: bool = False,
+    ) -> str:
+        """Build a custom ISO from in-scope regular files, or delete an empty selection."""
         lab_iso_dir = f"/var/lib/vz/template/iso/labs/lab-{lab_id}-vm-{lab_vm_id}"
         iso_basename = IsoToolService.get_lab_iso_basename(lab_id, lab_vm_id)
         lab_iso_path = f"/var/lib/vz/template/iso/{iso_basename}"
         
-        # Lọc danh sách an toàn
-        safe_items = []
-        for f in selected_files:
-            sf = re.sub(r'[^A-Za-z0-9_./-]', '', f)
-            if sf and ".." not in sf and not sf.startswith("/"):
-                # Xác định basename khi đưa vào iso
-                base_name = os.path.basename(sf)
-                safe_items.append((sf, base_name))
-
-        if not safe_items:
+        paths = IsoToolService._checked_iso_paths(selected_files, username, allow_all_private=allow_all_private)
+        if not paths:
             cleanup_cmd = f"rm -rf '{lab_iso_dir}' '{lab_iso_path}'"
             IsoToolService._run_pve_ssh_command(cleanup_cmd)
             return ""
 
-        # Tạo thư mục tạm trên Proxmox, tạo symlink tới file nguồn (từ PVE_TOOLS_DIR/<sf>), rồi chạy genisoimage
-        file_links = " ".join([f"ln -sf '{PVE_TOOLS_DIR}/{src}' '{lab_iso_dir}/{dst}';" for src, dst in safe_items])
-        build_cmd = (
-            f"mkdir -p '{lab_iso_dir}' && "
-            f"rm -rf '{lab_iso_dir}'/* && "
-            f"{file_links} "
-            f"genisoimage -J -r -follow-links -V 'LAB_{lab_id}_TOOLS' -o '{lab_iso_path}' '{lab_iso_dir}'"
-        )
-        logger.info(f"[ISO_SERVICE] Building custom ISO for Lab {lab_id} with {len(safe_items)} files...")
+        # Copy checked files into an isolated directory and only replace the ISO after a successful build.
+        root = shlex.quote(PVE_TOOLS_DIR)
+        stage_pattern = shlex.quote(f"/var/lib/vz/template/iso/.lab-{lab_id}-vm-{lab_vm_id}.XXXXXX")
+        sources = " ".join(shlex.quote(path) for path in paths)
+        build_cmd = f"""set -eu
+root=$(realpath -e -- {root})
+stage=$(mktemp -d -- {stage_pattern})
+trap 'rm -rf -- "$stage"' 0
+mkdir -- "$stage/files"
+for relative in {sources}; do
+    source="$root/$relative"
+    resolved=$(realpath -e -- "$source")
+    if [ "$resolved" != "$source" ] || [ ! -f "$source" ]; then
+        printf '%s\\n' 'ISO source is not a regular file in its approved location' >&2
+        exit 1
+    fi
+    destination="$stage/files/${{relative##*/}}"
+    cp -P -- "$source" "$destination"
+    if [ -L "$destination" ] || [ ! -f "$destination" ]; then
+        exit 1
+    fi
+done
+genisoimage -J -r -V 'LAB_{lab_id}_TOOLS' -o "$stage/output.iso" "$stage/files"
+mv -fT -- "$stage/output.iso" {shlex.quote(lab_iso_path)}
+"""
+        logger.info(f"[ISO_SERVICE] Building custom ISO for Lab {lab_id} with {len(paths)} files...")
         IsoToolService._run_pve_ssh_command(build_cmd)
         logger.info(f"[ISO_SERVICE] Custom ISO for Lab {lab_id} built successfully at {lab_iso_path}")
         return lab_iso_path

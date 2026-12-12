@@ -14,6 +14,7 @@ from app.request_utils import get_client_ip
 from app.schemas import LabOut, LabCreate, LabUpdate, LabClone, ExtensionRequestCreate, ExtensionRequestRespond, ExtensionRequestBatchRespond, ExtensionRequestOut
 from app.security import require_lecturer, require_student, get_current_user, require_any_user
 from app.services.file_service import FileService
+from app.services.iso_tool_service import IsoToolService
 
 router = APIRouter(prefix="/labs", tags=["Labs"])
 
@@ -123,6 +124,12 @@ def _validate_lab_vm(configuration: LabVM, enabled: bool) -> None:
     if not configuration.vm_password:
         raise HTTPException(status_code=422, detail="Vui lòng nhập mật khẩu kết nối máy ảo")
 
+def _validate_lab_iso_selection(configuration: LabVM, user: User) -> None:
+    IsoToolService.validate_iso_selection(
+        configuration.vm_drive_files or [], user.username, allow_all_private=user.role == "admin",
+    )
+
+
 def _validate_exam_submission_vms(definitions: List[LabVM], is_exam_mode: bool) -> None:
     selected = sum(bool(configuration.is_exam_submission_vm) for configuration in definitions)
     
@@ -174,6 +181,8 @@ def create_lab(
         definitions.append(configuration)
 
     _validate_exam_submission_vms(definitions, bool(lab_data.is_exam_mode))
+    for configuration in definitions:
+        _validate_lab_iso_selection(configuration, current_user)
 
     new_lab = Lab(
         title=lab_data.title,
@@ -201,8 +210,10 @@ def create_lab(
     for configuration in new_lab.vms:
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(new_lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    new_lab.id, configuration.id, configuration.vm_drive_files,
+                    username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Lab {new_lab.id}, "
                              f"VM configuration {configuration.id}: {e}")
@@ -267,12 +278,17 @@ def update_lab(
     iso_changed = []
     candidates = {}
     for definition_id, definition in definitions.items():
+        definition_changes = changes.get(definition_id, {})
         candidate = LabVM(**{
             key: getattr(definition, key) for key in
             ("template_vmid", "is_linked_clone", *editable_fields)})
-        for key, value in changes.get(definition_id, {}).items():
+        for key, value in definition_changes.items():
             setattr(candidate, key, value)
         _validate_lab_vm(candidate, bool(enabled))
+        if "vm_drive_files" in definition_changes or (
+            "vm_drive_mode" in definition_changes and candidate.vm_drive_mode == "custom"
+        ):
+            _validate_lab_iso_selection(candidate, current_user)
         if (candidate.vm_drive_mode, candidate.vm_drive_files) != (
                 definition.vm_drive_mode, definition.vm_drive_files):
             iso_changed.append(definition_id)
@@ -328,8 +344,10 @@ def update_lab(
         configuration = definitions[definition_id]
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    lab.id, configuration.id, configuration.vm_drive_files,
+                    username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
                 iso_name = IsoToolService.get_lab_iso_basename(lab.id, configuration.id)
                 IsoToolService.sync_to_running_vms(lab_id=lab.id, lab_vm_id=configuration.id, iso_name=iso_name)
             except Exception as e:
@@ -458,6 +476,9 @@ def clone_lab(
     if current_user.role == "lecturer" and current_user not in target_class.users:
         raise HTTPException(status_code=403, detail="Bạn không có quyền giao bài cho lớp học phần đích này")
 
+    for configuration in source_lab.vms:
+        _validate_lab_iso_selection(configuration, current_user)
+
     # Sao chép độc lập các tệp đính kèm sang bản ghi và file vật lý mới để tránh việc xóa một bài lab làm mất file của bài lab kia
     cloned_attachments = []
     if source_lab.attachment_files:
@@ -512,8 +533,10 @@ def clone_lab(
     for configuration in cloned_lab.vms:
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(cloned_lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    cloned_lab.id, configuration.id, configuration.vm_drive_files,
+                    username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
                 logger.info(f"[LABS] Custom ISO built for Cloned Lab {cloned_lab.id}, configuration {configuration.id}")
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Cloned Lab {cloned_lab.id}: {e}")
@@ -811,10 +834,11 @@ def get_proxmox_templates(
 def get_available_vm_tool_files(
     current_user: User = Depends(require_lecturer)
 ):
-    """API Liệt kê danh sách các file trong kho công cụ ổ D: (bao gồm kho chung và các không gian riêng)"""
-    from app.services.iso_tool_service import IsoToolService
+    """Liệt kê nguồn công cụ ISO trong phạm vi người gọi được phép sử dụng."""
     try:
-        return IsoToolService.list_all_available_files()
+        return IsoToolService.list_available_files_for(
+            current_user.username, allow_all_private=current_user.role == "admin",
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
