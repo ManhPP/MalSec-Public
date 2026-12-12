@@ -48,6 +48,10 @@ class UserUpdate(BaseModel):
     email: Optional[str] = None
     is_active: Optional[bool] = None
 
+class VmToolApproval(BaseModel):
+    sha256: str = Field(pattern=r"^[A-Fa-f0-9]{64}$")
+
+
 class UserOut(UserBase):
     id: int
     created_at: datetime

@@ -241,6 +241,9 @@ class VmToolFile(Base):
     scope = Column(String, nullable=False, default='common', index=True)  # 'common' hoặc 'lecturer_<username>'
     uploaded_by_id = Column(Integer, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     size_bytes = Column(Integer, default=0)
+    sha256 = Column(String(64), nullable=True)
+    approved_sha256 = Column(String(64), nullable=True)
+    approved_version = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.now)
 
     # Relationships

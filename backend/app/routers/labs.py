@@ -124,9 +124,9 @@ def _validate_lab_vm(configuration: LabVM, enabled: bool) -> None:
     if not configuration.vm_password:
         raise HTTPException(status_code=422, detail="Vui lòng nhập mật khẩu kết nối máy ảo")
 
-def _validate_lab_iso_selection(configuration: LabVM, user: User) -> None:
+def _validate_lab_iso_selection(configuration: LabVM, user: User, db: Session) -> None:
     IsoToolService.validate_iso_selection(
-        configuration.vm_drive_files or [], user.username, allow_all_private=user.role == "admin",
+        configuration.vm_drive_files or [], user.username, db=db, allow_all_private=user.role == "admin",
     )
 
 
@@ -182,7 +182,7 @@ def create_lab(
 
     _validate_exam_submission_vms(definitions, bool(lab_data.is_exam_mode))
     for configuration in definitions:
-        _validate_lab_iso_selection(configuration, current_user)
+        _validate_lab_iso_selection(configuration, current_user, db)
 
     new_lab = Lab(
         title=lab_data.title,
@@ -212,7 +212,7 @@ def create_lab(
             try:
                 IsoToolService.build_lab_iso(
                     new_lab.id, configuration.id, configuration.vm_drive_files,
-                    username=current_user.username, allow_all_private=current_user.role == "admin",
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
                 )
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Lab {new_lab.id}, "
@@ -288,7 +288,7 @@ def update_lab(
         if "vm_drive_files" in definition_changes or (
             "vm_drive_mode" in definition_changes and candidate.vm_drive_mode == "custom"
         ):
-            _validate_lab_iso_selection(candidate, current_user)
+            _validate_lab_iso_selection(candidate, current_user, db)
         if (candidate.vm_drive_mode, candidate.vm_drive_files) != (
                 definition.vm_drive_mode, definition.vm_drive_files):
             iso_changed.append(definition_id)
@@ -346,7 +346,7 @@ def update_lab(
             try:
                 IsoToolService.build_lab_iso(
                     lab.id, configuration.id, configuration.vm_drive_files,
-                    username=current_user.username, allow_all_private=current_user.role == "admin",
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
                 )
                 iso_name = IsoToolService.get_lab_iso_basename(lab.id, configuration.id)
                 IsoToolService.sync_to_running_vms(lab_id=lab.id, lab_vm_id=configuration.id, iso_name=iso_name)
@@ -477,7 +477,7 @@ def clone_lab(
         raise HTTPException(status_code=403, detail="Bạn không có quyền giao bài cho lớp học phần đích này")
 
     for configuration in source_lab.vms:
-        _validate_lab_iso_selection(configuration, current_user)
+        _validate_lab_iso_selection(configuration, current_user, db)
 
     # Sao chép độc lập các tệp đính kèm sang bản ghi và file vật lý mới để tránh việc xóa một bài lab làm mất file của bài lab kia
     cloned_attachments = []
@@ -535,7 +535,7 @@ def clone_lab(
             try:
                 IsoToolService.build_lab_iso(
                     cloned_lab.id, configuration.id, configuration.vm_drive_files,
-                    username=current_user.username, allow_all_private=current_user.role == "admin",
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
                 )
                 logger.info(f"[LABS] Custom ISO built for Cloned Lab {cloned_lab.id}, configuration {configuration.id}")
             except Exception as e:
@@ -1348,7 +1348,10 @@ def list_my_vm_tool_files(
             owner_map[rec.filename] = {
                 "owner_id": rec.uploaded_by_id,
                 "owner_username": rec.uploaded_by.username if rec.uploaded_by else "admin",
-                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator"
+                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator",
+                "sha256": rec.sha256,
+                "approved_sha256": rec.approved_sha256,
+                "approved_version": rec.approved_version,
             }
 
         enriched_files = []
@@ -1356,14 +1359,13 @@ def list_my_vm_tool_files(
             fname = f["filename"]
             info = owner_map.get(fname)
             if info:
-                f["owner_id"] = info["owner_id"]
-                f["owner_username"] = info["owner_username"]
-                f["owner_name"] = info["owner_name"]
+                f.update(info)
             else:
                 # Nếu file có sẵn từ trước hoặc do admin đặt trực tiếp trên host
                 f["owner_id"] = None
                 f["owner_username"] = "system"
                 f["owner_name"] = "System / Admin"
+                f["sha256"] = f["approved_sha256"] = f["approved_version"] = None
             
             # Giảng viên chỉ có quyền xóa nếu là Admin hoặc là chính chủ nhân upload file
             can_delete = (current_user.role == "admin") or (resolved_scope != "common") or (f["owner_username"] == current_user.username)
@@ -1384,41 +1386,35 @@ def upload_my_vm_tool_file(
     current_user: User = Depends(require_lecturer)
 ):
     """API Upload file vào không gian riêng hoặc không gian chung của Giảng viên"""
-    from sqlalchemy.orm.exc import MultipleResultsFound
     from app.services.iso_tool_service import IsoToolService
     try:
-        resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
-        filename = IsoToolService.normalize_upload_filename(file.filename)
-        if resolved_scope == "common":
-            IsoToolService.lock_common_file(db, filename)
-
-        records = db.query(VmToolFile).filter(
-            VmToolFile.filename == filename,
-            VmToolFile.scope == resolved_scope
+        resolved_scope = IsoToolService._sanitize_scope(
+            "common" if scope == "common" else f"lecturer_{current_user.username}"
         )
+        filename = IsoToolService.normalize_upload_filename(file.filename)
+        IsoToolService.lock_file(db, resolved_scope, filename)
+        existing_rec = IsoToolService.get_file_record(db, resolved_scope, filename)
         if resolved_scope == "common" and current_user.role != "admin":
-            try:
-                existing_rec = records.one_or_none()
-            except MultipleResultsFound as exc:
-                raise HTTPException(status_code=409, detail="Chủ sở hữu của tệp trong kho chung không rõ ràng.") from exc
             if existing_rec is not None and existing_rec.uploaded_by_id != current_user.id:
                 raise HTTPException(status_code=403, detail="Bạn không có quyền ghi đè tệp này trong kho chung.")
             if existing_rec is None and IsoToolService.file_exists(filename, scope=resolved_scope):
                 raise HTTPException(status_code=403, detail="Tệp trong kho chung chưa có chủ sở hữu được xác nhận.")
-        else:
-            existing_rec = records.first()
 
-        result = IsoToolService.upload_file(file, scope=resolved_scope)
+        result = IsoToolService.upload_file(
+            file, scope=resolved_scope, approved_sha256=existing_rec.approved_sha256 if existing_rec else None,
+        )
 
         if existing_rec:
             existing_rec.uploaded_by_id = current_user.id
             existing_rec.size_bytes = result['size_bytes']
+            existing_rec.sha256 = result["sha256"]
         else:
             new_rec = VmToolFile(
                 filename=result['filename'],
                 scope=resolved_scope,
                 uploaded_by_id=current_user.id,
-                size_bytes=result['size_bytes']
+                size_bytes=result['size_bytes'],
+                sha256=result["sha256"],
             )
             db.add(new_rec)
         
@@ -1449,23 +1445,23 @@ def delete_my_vm_tool_file(
     """API Xóa file khỏi không gian riêng hoặc không gian chung (chỉ chủ sở hữu hoặc admin mới được xóa)"""
     from app.services.iso_tool_service import IsoToolService
     try:
-        resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
+        resolved_scope = IsoToolService._sanitize_scope(
+            "common" if scope == "common" else f"lecturer_{current_user.username}"
+        )
         filename = IsoToolService.normalize_delete_filename(filename)
-        if resolved_scope == "common":
-            IsoToolService.lock_common_file(db, filename)
+        IsoToolService.lock_file(db, resolved_scope, filename)
+        rec = IsoToolService.get_file_record(db, resolved_scope, filename)
         
         # Kiểm tra quyền: nếu là không gian chung và user không phải admin
         if resolved_scope == "common" and current_user.role != "admin":
-            rec = db.query(VmToolFile).filter(
-                VmToolFile.filename == filename,
-                VmToolFile.scope == "common"
-            ).first()
             if not rec or rec.uploaded_by_id != current_user.id:
                 raise HTTPException(
                     status_code=403, 
                     detail="Permission denied: You can only delete files that you uploaded in Common Drive D:. Other instructors' or system files can only be deleted by an Administrator."
                 )
 
+        if resolved_scope == "common" and rec and rec.approved_sha256:
+            IsoToolService.rebuild_iso(db, exclude_filename=filename)
         IsoToolService.delete_file(filename, scope=resolved_scope)
         
         # Xóa record CSDL nếu có

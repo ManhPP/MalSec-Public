@@ -4,13 +4,16 @@ import subprocess
 import json
 import re
 import shlex
+import uuid
 from tempfile import NamedTemporaryFile
 from typing import List, Dict, Any
 from fastapi import UploadFile, HTTPException
-from sqlalchemy import text
+from sqlalchemy import text, tuple_
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import MultipleResultsFound
 from app.config import settings
 from app.logging_config import logger
+from app.models import VmToolFile
 from app.services.pve_ssh import pve_ssh_host_key_options
 from app.services.vm_service import get_pve_client
 
@@ -79,11 +82,19 @@ class IsoToolService:
         return safe_name
 
     @staticmethod
-    def lock_common_file(db: Session, filename: str) -> None:
-        """Serialize common-file mutations until the caller commits or rolls back."""
-        digest = hashlib.sha256(f"vm_tool_files:common:{filename}".encode("utf-8")).digest()
+    def lock_file(db: Session, scope: str, filename: str) -> None:
+        """Serialize file mutations until the caller commits or rolls back."""
+        safe_scope = IsoToolService._sanitize_scope(scope)
+        digest = hashlib.sha256(f"vm_tool_files:{safe_scope}:{filename}".encode("utf-8")).digest()
         lock_key = int.from_bytes(digest[:8], "big", signed=True)
         db.execute(text("SELECT pg_advisory_xact_lock(CAST(:key AS BIGINT))"), {"key": lock_key})
+
+    @staticmethod
+    def get_file_record(db: Session, scope: str, filename: str) -> VmToolFile | None:
+        try:
+            return db.query(VmToolFile).filter_by(scope=scope, filename=filename).one_or_none()
+        except MultipleResultsFound as exc:
+            raise HTTPException(status_code=409, detail="Thông tin phiên bản của tệp không rõ ràng.") from exc
 
     @staticmethod
     def file_exists(filename: str, scope: str) -> bool:
@@ -114,7 +125,7 @@ class IsoToolService:
             if len(parts) >= 9:
                 perms, _, owner, group, size_str, date_str, time_str, tz_str, fname = parts
                 # Bỏ qua directory và thư mục con lecturers nếu đang ở root
-                if fname in (".", "..", "lecturers") or perms.startswith("d"):
+                if fname in (".", "..", "lecturers") or fname.startswith(".vm-tool-") or perms.startswith("d"):
                     continue
                 try:
                     size_bytes = int(size_str)
@@ -135,6 +146,8 @@ class IsoToolService:
     def _iso_source_scope(path: str) -> str:
         parts = path.split("/")
         if any(part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts):
+            raise HTTPException(status_code=422, detail="Đường dẫn nguồn ISO không hợp lệ.")
+        if parts[-1].startswith(".vm-tool-"):
             raise HTTPException(status_code=422, detail="Đường dẫn nguồn ISO không hợp lệ.")
         if parts[0] != "lecturers":
             return "common"
@@ -215,42 +228,94 @@ class IsoToolService:
 
     @staticmethod
     def validate_iso_selection(
-        selected_files: List[str], username: str, *, allow_all_private: bool = False
+        selected_files: List[str], username: str, *, db: Session, allow_all_private: bool = False
     ) -> None:
         paths = IsoToolService._checked_iso_paths(selected_files, username, allow_all_private=allow_all_private)
         if paths:
+            IsoToolService._approved_iso_hashes(db, paths)
             available = IsoToolService.list_available_files_for(username, allow_all_private=allow_all_private)
             if not set(paths).issubset({item["rel_path"] for item in available}):
                 raise HTTPException(status_code=422, detail="Một hoặc nhiều tệp đã chọn không có trong kho công cụ.")
 
     @staticmethod
-    def rebuild_iso() -> None:
-        """Đóng gói lại file ISO tools-1001.iso từ thư mục tools-content (loại trừ lecturers subfolder khỏi đĩa chung)"""
-        cmd = (
-            f"genisoimage -J -r -m lecturers -V 'LAB_TOOLS' -o {PVE_ISO_PATH} {PVE_TOOLS_DIR}"
-        )
-        logger.info("[ISO_SERVICE] Rebuilding tools-1001.iso on Proxmox node...")
-        IsoToolService._run_pve_ssh_command(cmd)
-        logger.info("[ISO_SERVICE] tools-1001.iso rebuild successfully completed.")
+    def _approved_iso_hashes(db: Session, paths: List[str]) -> Dict[str, str]:
+        identities = {}
+        for path in paths:
+            scope = IsoToolService._iso_source_scope(path)
+            filename = path if scope == "common" else path.split("/", 2)[2]
+            identities[(scope, filename)] = path
+        if not identities:
+            return {}
+        rows = db.query(VmToolFile).filter(tuple_(VmToolFile.scope, VmToolFile.filename).in_(list(identities))).all()
+        approved = {}
+        for row in rows:
+            path = identities[(row.scope, row.filename)]
+            if path in approved or not row.approved_version or not re.fullmatch(r"[0-9a-f]{64}", row.approved_sha256 or ""):
+                raise HTTPException(status_code=409, detail="Phiên bản nguồn ISO chưa được xác nhận phê duyệt.")
+            approved[path] = row.approved_sha256
+        if len(approved) != len(paths):
+            raise HTTPException(status_code=409, detail="Một hoặc nhiều tệp nguồn ISO chưa được phê duyệt.")
+        return approved
 
     @staticmethod
-    def upload_file(upload_file: UploadFile, scope: str | None = "common") -> Dict[str, Any]:
+    def rebuild_iso(db: Session, *, exclude_filename: str | None = None) -> None:
+        """Rebuild the shared ISO from approved common files only."""
+        IsoToolService.lock_file(db, "common", "")
+        rows = db.query(VmToolFile.filename).filter(
+            VmToolFile.scope == "common", VmToolFile.approved_sha256.isnot(None),
+        ).order_by(VmToolFile.filename).all()
+        paths = IsoToolService._checked_iso_paths(
+            [row.filename for row in rows if row.filename != exclude_filename], "", allow_all_private=False,
+        )
+        IsoToolService._build_verified_iso(
+            PVE_ISO_PATH, "LAB_TOOLS", IsoToolService._approved_iso_hashes(db, paths),
+        )
+
+    @staticmethod
+    def read_file_sha256(filename: str, scope: str) -> str:
+        safe_scope = IsoToolService._sanitize_scope(scope)
+        filename = IsoToolService.normalize_upload_filename(filename)
+        relative = filename if safe_scope == "common" else f"lecturers/{safe_scope.removeprefix('lecturer_')}/{filename}"
+        IsoToolService._iso_source_scope(relative)
+        result = IsoToolService._run_pve_ssh_command(
+            f"""set -eu
+root=$(realpath -e -- {shlex.quote(PVE_TOOLS_DIR)})
+source="$root"/{shlex.quote(relative)}
+[ "$(realpath -e -- "$source")" = "$source" ] && [ -f "$source" ] || exit 1
+sha256sum -- "$source"
+"""
+        )
+        digest = result.partition(" ")[0]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError("Unexpected SHA-256 output for a tool file")
+        return digest
+
+    @staticmethod
+    def upload_file(
+        upload_file: UploadFile, scope: str | None = "common", *, approved_sha256: str | None = None,
+    ) -> Dict[str, Any]:
         """Tải file từ Admin/Lecturer lên thư mục chung hoặc thư mục riêng của giảng viên trên Proxmox"""
         safe_name = IsoToolService.normalize_upload_filename(upload_file.filename)
         target_dir = IsoToolService.get_target_dir(scope)
         safe_scope = IsoToolService._sanitize_scope(scope)
 
         temp_local_path = None
+        remote_temp = None
+        digest = hashlib.sha256()
         try:
             with NamedTemporaryFile(prefix="vm-tool-", delete=False) as f:
                 temp_local_path = f.name
                 while chunk := upload_file.file.read(1024 * 1024):
                     f.write(chunk)
+                    digest.update(chunk)
 
+            incoming_sha256 = digest.hexdigest()
+            if approved_sha256 is not None and incoming_sha256 != approved_sha256:
+                raise HTTPException(status_code=409, detail="Nội dung mới khác phiên bản đã duyệt.")
             file_size = os.path.getsize(temp_local_path)
 
-            # Đảm bảo target_dir trên Proxmox tồn tại
-            IsoToolService._run_pve_ssh_command(f"mkdir -p '{target_dir}'")
+            IsoToolService._run_pve_ssh_command(f"mkdir -p -- {shlex.quote(target_dir)}")
+            remote_temp = f"{target_dir}/.vm-tool-{uuid.uuid4().hex}"
 
             # Copy file sang Proxmox node qua SCP
             scp_cmd = [
@@ -259,23 +324,36 @@ class IsoToolService:
                 *pve_ssh_host_key_options(),
                 "-o", "ConnectTimeout=10",
                 temp_local_path,
-                f"{PVE_SSH_USER}@{PVE_SSH_HOST}:{target_dir}/{safe_name}"
+                f"{PVE_SSH_USER}@{PVE_SSH_HOST}:{remote_temp}"
             ]
             res = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=120)
             if res.returncode != 0:
                 raise RuntimeError(f"SCP upload failed: {res.stderr}")
 
-            # Nếu upload vào common, đóng gói lại tools-1001.iso
-            if safe_scope == "common":
-                IsoToolService.rebuild_iso()
+            staged = shlex.quote(remote_temp)
+            target = shlex.quote(f"{target_dir}/{safe_name}")
+            IsoToolService._run_pve_ssh_command(
+                f"""set -eu
+digest=$(sha256sum -- {staged})
+[ "${{digest%% *}}" = '{incoming_sha256}' ] || exit 1
+mv -fT -- {staged} {target}
+"""
+            )
+            remote_temp = None
             
             return {
                 "filename": safe_name, 
                 "scope": safe_scope, 
                 "size_bytes": file_size, 
+                "sha256": incoming_sha256,
                 "message": f"Successfully uploaded {safe_name} to {safe_scope} workspace"
             }
         finally:
+            if remote_temp is not None:
+                try:
+                    IsoToolService._run_pve_ssh_command(f"rm -f -- {shlex.quote(remote_temp)}")
+                except Exception:
+                    logger.warning("[ISO_SERVICE] Could not clean up staged upload", exc_info=True)
             if temp_local_path is not None:
                 os.remove(temp_local_path)
 
@@ -285,13 +363,8 @@ class IsoToolService:
         safe_name = IsoToolService.normalize_delete_filename(filename)
 
         target_dir = IsoToolService.get_target_dir(scope)
-        safe_scope = IsoToolService._sanitize_scope(scope)
-
         cmd = f"rm -f '{target_dir}/{safe_name}'"
         IsoToolService._run_pve_ssh_command(cmd)
-
-        if safe_scope == "common":
-            IsoToolService.rebuild_iso()
 
     @staticmethod
     def get_lab_iso_basename(lab_id: int, lab_vm_id: int) -> str:
@@ -301,7 +374,7 @@ class IsoToolService:
     @staticmethod
     def build_lab_iso(
         lab_id: int, lab_vm_id: int, selected_files: List[str], *,
-        username: str = "", allow_all_private: bool = False,
+        db: Session | None = None, username: str = "", allow_all_private: bool = False,
     ) -> str:
         """Build a custom ISO from in-scope regular files, or delete an empty selection."""
         lab_iso_dir = f"/var/lib/vz/template/iso/labs/lab-{lab_id}-vm-{lab_vm_id}"
@@ -313,17 +386,26 @@ class IsoToolService:
             cleanup_cmd = f"rm -rf '{lab_iso_dir}' '{lab_iso_path}'"
             IsoToolService._run_pve_ssh_command(cleanup_cmd)
             return ""
+        if db is None:
+            raise ValueError("An approval database session is required to build an ISO")
+        manifest = IsoToolService._approved_iso_hashes(db, paths)
+        IsoToolService._build_verified_iso(lab_iso_path, f"LAB_{lab_id}_TOOLS", manifest)
+        return lab_iso_path
 
+    @staticmethod
+    def _build_verified_iso(iso_path: str, volume: str, manifest: Dict[str, str]) -> None:
         # Copy checked files into an isolated directory and only replace the ISO after a successful build.
         root = shlex.quote(PVE_TOOLS_DIR)
-        stage_pattern = shlex.quote(f"/var/lib/vz/template/iso/.lab-{lab_id}-vm-{lab_vm_id}.XXXXXX")
-        sources = " ".join(shlex.quote(path) for path in paths)
+        stage_pattern = shlex.quote(f"{os.path.dirname(iso_path)}/.vm-tools-iso.XXXXXX")
+        sources = " ".join(shlex.quote(f"{path}={digest}") for path, digest in manifest.items())
         build_cmd = f"""set -eu
 root=$(realpath -e -- {root})
 stage=$(mktemp -d -- {stage_pattern})
 trap 'rm -rf -- "$stage"' 0
 mkdir -- "$stage/files"
-for relative in {sources}; do
+for entry in {sources}; do
+    relative="${{entry%=*}}"
+    expected="${{entry##*=}}"
     source="$root/$relative"
     resolved=$(realpath -e -- "$source")
     if [ "$resolved" != "$source" ] || [ ! -f "$source" ]; then
@@ -335,14 +417,17 @@ for relative in {sources}; do
     if [ -L "$destination" ] || [ ! -f "$destination" ]; then
         exit 1
     fi
+    digest=$(sha256sum -- "$destination")
+    if [ "${{digest%% *}}" != "$expected" ]; then
+        printf '%s\\n' 'ISO source SHA-256 differs from the approved version' >&2
+        exit 1
+    fi
 done
-genisoimage -J -r -V 'LAB_{lab_id}_TOOLS' -o "$stage/output.iso" "$stage/files"
-mv -fT -- "$stage/output.iso" {shlex.quote(lab_iso_path)}
+genisoimage -J -r -V {shlex.quote(volume)} -o "$stage/output.iso" "$stage/files"
+mv -fT -- "$stage/output.iso" {shlex.quote(iso_path)}
 """
-        logger.info(f"[ISO_SERVICE] Building custom ISO for Lab {lab_id} with {len(paths)} files...")
+        logger.info("[ISO_SERVICE] Building %s with %d approved files", iso_path, len(manifest))
         IsoToolService._run_pve_ssh_command(build_cmd)
-        logger.info(f"[ISO_SERVICE] Custom ISO for Lab {lab_id} built successfully at {lab_iso_path}")
-        return lab_iso_path
 
     @staticmethod
     def sync_to_running_vms(lab_id: int | None = None, iso_name: str | None = None,

@@ -84,6 +84,9 @@ for i in range(5):
                 );
                 CREATE INDEX IF NOT EXISTS idx_vm_tool_files_scope ON vm_tool_files(scope);
                 CREATE INDEX IF NOT EXISTS idx_vm_tool_files_filename ON vm_tool_files(filename);
+                ALTER TABLE vm_tool_files ADD COLUMN IF NOT EXISTS sha256 VARCHAR(64);
+                ALTER TABLE vm_tool_files ADD COLUMN IF NOT EXISTS approved_sha256 VARCHAR(64);
+                ALTER TABLE vm_tool_files ADD COLUMN IF NOT EXISTS approved_version INTEGER;
             """))
             conn.commit()
         break
