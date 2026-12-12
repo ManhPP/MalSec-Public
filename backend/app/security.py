@@ -3,7 +3,7 @@ from typing import Optional
 import hashlib
 from jose import jwt, JWTError
 from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status, Request
+from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 from app.config import settings
@@ -118,31 +118,3 @@ require_admin = RoleChecker(["admin"])
 require_lecturer = RoleChecker(["lecturer", "admin"])
 require_student = RoleChecker(["student"])
 require_any_user = RoleChecker(["admin", "lecturer", "student"])
-
-def get_current_user_flexible(request: Request, db: Session = Depends(get_db)) -> User:
-    """Dependency getting User from JWT (Header or Query Param)"""
-    authorization: str = request.headers.get("Authorization")
-    token = None
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.partition(" ")[2].strip()
-    else:
-        token = request.query_params.get("token")
-
-    return _authenticate_token(token, db).user
-
-class FlexibleRoleChecker:
-    """Flexible RBAC role checker dependency"""
-    def __init__(self, allowed_roles: list):
-        self.allowed_roles = allowed_roles
-
-    def __call__(self, current_user: User = Depends(get_current_user_flexible)) -> User:
-        if current_user.role not in self.allowed_roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access forbidden: Insufficient permissions"
-            )
-        return current_user
-
-require_lecturer_flexible = FlexibleRoleChecker(["lecturer", "admin"])
-require_any_user_flexible = FlexibleRoleChecker(["admin", "lecturer", "student"])
-

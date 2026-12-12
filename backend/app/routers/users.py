@@ -15,9 +15,12 @@ def get_users(
     db: Session = Depends(get_db), 
     current_user: User = Depends(require_lecturer)
 ):
-    """API Lấy danh sách tài khoản (Admin lấy tất cả, Giảng viên chỉ lấy Sinh viên)"""
+    """API Lấy danh sách tài khoản (Admin lấy tất cả, Giảng viên lấy Sinh viên thuộc lớp phụ trách)"""
     if current_user.role == "lecturer":
-        return db.query(User).filter(User.role == "student").order_by(User.id.desc()).all()
+        return db.query(User).filter(
+            User.role == "student",
+            User.classes.any(Class.users.any(id=current_user.id))
+        ).order_by(User.id.desc()).all()
     return db.query(User).order_by(User.id.desc()).all()
 
 @router.get("/{user_id}", response_model=UserOut)

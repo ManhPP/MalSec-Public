@@ -104,7 +104,17 @@ def get_lab_detail(
         ).first()
         if not belongs:
             raise HTTPException(status_code=403, detail="Bạn không thuộc lớp học phần chứa bài lab này")
+        if not lab.is_active:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
         return _filter_lab_attachments_for_user(lab, current_user)
+
+    if current_user.role == "lecturer":
+        belongs = db.query(Class).filter(
+            Class.id == lab.class_id,
+            Class.users.any(id=current_user.id)
+        ).first()
+        if not belongs:
+            raise HTTPException(status_code=403, detail="Bạn không quản lý lớp học phần chứa bài lab này")
             
     return lab
 

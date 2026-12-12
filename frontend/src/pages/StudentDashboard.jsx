@@ -1,3 +1,4 @@
+import { submissionFileUrl, fetchFile, downloadFile } from '../lib/files'
 import React, { useState, useEffect, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { 
@@ -928,76 +929,67 @@ export default function StudentDashboard() {
 
 
   // In-Browser Document Preview Handler (DOCX, PDF, Code, Images)
+  const previewRequestRef = useRef(null)
+  useEffect(() => () => previewRequestRef.current?.abort(), [])
+  useEffect(() => {
+    const url = previewDoc?.url
+    return () => { if (url) URL.revokeObjectURL(url) }
+  }, [previewDoc?.url])
+
+  const handleDownloadFile = async (attachment) => {
+    try {
+      await downloadFile(submissionFileUrl(attachment.filepath, true), attachment.original_filename || attachment.filename)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
   const handleOpenDocPreview = async (attachment) => {
-    if (!attachment || !attachment.filepath) return
-    const token = localStorage.getItem('malsec_token')
-    const fileUrl = `/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&token=${token}`
+    if (!attachment?.filepath) return
+    previewRequestRef.current?.abort()
+    const controller = new AbortController()
+    previewRequestRef.current = controller
     const filename = attachment.original_filename || attachment.filename || 'document'
     const ext = filename.split('.').pop().toLowerCase()
-
-    setPreviewError('')
     const isCode = ['c', 'cpp', 'h', 'hpp', 'py', 'java', 'asm', 's', 'js', 'ts', 'html', 'css', 'json', 'sql', 'sh', 'ps1', 'rs', 'go', 'txt', 'log'].includes(ext)
-    setPreviewDoc({
-      filename,
-      filepath: attachment.filepath,
-      url: fileUrl,
-      type: ext === 'docx' ? 'docx' : ext === 'pdf' ? 'pdf' : ['png', 'jpg', 'jpeg'].includes(ext) ? 'image' : isCode ? 'code' : 'other',
-      content: ''
-    })
-
-    // If Code / Text, fetch text content directly
-    if (isCode) {
-      setPreviewLoading(true)
-      try {
-        const res = await fetch(fileUrl)
-        if (!res.ok) throw new Error('Unable to download source code file from server')
-        const textContent = await res.text()
-        setPreviewDoc(prev => prev ? { ...prev, content: textContent } : null)
-      } catch (err) {
-        console.error('Error loading code file:', err)
-        setPreviewError('Source code preview error: ' + err.message)
-      } finally {
-        setPreviewLoading(false)
-      }
-      return
-    }
-
-    // If DOCX, fetch arrayBuffer and render via docx-preview
-    if (ext === 'docx') {
-      setPreviewLoading(true)
-      try {
-        const res = await fetch(fileUrl)
-        if (!res.ok) throw new Error('Unable to download Word document from server')
-        const arrayBuffer = await res.arrayBuffer()
-        
-        setTimeout(async () => {
-          if (docxContainerRef.current) {
-            docxContainerRef.current.innerHTML = ''
-            await renderAsync(arrayBuffer, docxContainerRef.current, null, {
-              className: 'docx-preview-content',
-              inWrapper: false,
-              ignoreWidth: false,
-              ignoreHeight: false,
-              breakPages: true
-            })
-            const grayEls = docxContainerRef.current.querySelectorAll('*')
-            grayEls.forEach(el => {
-              if (el.style && (el.style.background === 'gray' || el.style.backgroundColor === 'gray')) {
-                el.style.background = '#ffffff'
-              }
-            })
+    const type = ext === 'docx' ? 'docx' : ext === 'pdf' ? 'pdf' : ['png', 'jpg', 'jpeg'].includes(ext) ? 'image' : isCode ? 'code' : 'other'
+    setPreviewError('')
+    setPreviewLoading(true)
+    setPreviewDoc({ filename, filepath: attachment.filepath, url: '', type, content: '' })
+    try {
+      const response = await fetchFile(submissionFileUrl(attachment.filepath), controller.signal)
+      if (isCode) {
+        const content = await response.text()
+        if (!controller.signal.aborted) setPreviewDoc(prev => prev ? { ...prev, content } : null)
+      } else if (type === 'docx') {
+        const buffer = await response.arrayBuffer()
+        if (controller.signal.aborted || !docxContainerRef.current) return
+        docxContainerRef.current.innerHTML = ''
+        await renderAsync(buffer, docxContainerRef.current, null, {
+          className: 'docx-preview-content', inWrapper: false,
+          ignoreWidth: false, ignoreHeight: false, breakPages: true
+        })
+        if (controller.signal.aborted || !docxContainerRef.current) return
+        docxContainerRef.current.querySelectorAll('*').forEach(el => {
+          if (el.style && (el.style.background === 'gray' || el.style.backgroundColor === 'gray')) {
+            el.style.background = '#ffffff'
           }
-          setPreviewLoading(false)
-        }, 150)
-      } catch (err) {
-        console.error('Error rendering DOCX:', err)
-        setPreviewError('Error displaying DOCX document: ' + err.message)
-        setPreviewLoading(false)
+        })
+      } else if (type === 'pdf' || type === 'image') {
+        const blob = await response.blob()
+        if (controller.signal.aborted) return
+        const url = URL.createObjectURL(blob)
+        setPreviewDoc(prev => prev ? { ...prev, url } : null)
       }
+    } catch (err) {
+      if (!controller.signal.aborted) setPreviewError(err.message)
+    } finally {
+      if (!controller.signal.aborted) setPreviewLoading(false)
     }
   }
 
   const handleCloseDocPreview = () => {
+    previewRequestRef.current?.abort()
     setPreviewDoc(null)
     setPreviewLoading(false)
     setPreviewError('')
@@ -2994,7 +2986,6 @@ export default function StudentDashboard() {
                       const isDocx = ext === 'docx'
                       const isImg = ['png', 'jpg', 'jpeg'].includes(ext)
                       const canPreview = isPdf || isDocx || isCode || isImg
-                      const fileUrl = `/api/submissions/file?path=${encodeURIComponent(item.filepath)}&token=${localStorage.getItem('malsec_token')}`
 
                       return (
                         <div
@@ -3039,16 +3030,14 @@ export default function StudentDashboard() {
                                 <Eye size={13} /> View
                               </button>
                             )}
-                            <a
-                              href={`${fileUrl}&download=true`}
-                              target="_blank"
-                              rel="noreferrer"
+                            <button
+                              type="button" onClick={() => handleDownloadFile({ ...item, original_filename: fname })}
                               className="btn btn-primary"
                               style={{ padding: '4px 10px', fontSize: '11.5px', textDecoration: 'none', display: 'flex', alignItems: 'center', gap: '4px' }}
                               title="Download to computer"
                             >
                               <Download size={13} /> Download
-                            </a>
+                            </button>
                           </div>
                         </div>
                       )
@@ -3107,15 +3096,13 @@ export default function StudentDashboard() {
                                     <Eye size={12} /> View
                                   </button>
                                 )}
-                                <a
-                                  href={`/api/submissions/file?path=${encodeURIComponent(att.filepath)}&download=true&token=${localStorage.getItem('malsec_token')}`}
+                                <button
+                                  type="button" onClick={() => handleDownloadFile(att)}
                                   className="btn btn-secondary"
                                   style={{ padding: '3px 8px', fontSize: '11px' }}
-                                  target="_blank"
-                                  rel="noreferrer"
                                 >
                                   <Download size={12} />
-                                </a>
+                                </button>
                               </div>
                             </div>
                           )
@@ -3337,14 +3324,12 @@ export default function StudentDashboard() {
                                     ) : (
                                       <FileText size={16} style={{ color: 'var(--neon-cyan)', flexShrink: 0 }} />
                                     )}
-                                    <a 
-                                      href={`/api/submissions/file?path=${encodeURIComponent(att.filepath)}&token=${localStorage.getItem('malsec_token')}`}
-                                      target="_blank"
-                                      rel="noreferrer"
+                                    <button
+                                      type="button" onClick={() => handleDownloadFile(att)}
                                       style={{ color: 'var(--neon-cyan)', textDecoration: 'underline', fontWeight: '500', wordBreak: 'break-all' }}
                                     >
                                       {att.original_filename}
-                                    </a>
+                                    </button>
                                     {isCode && (
                                       <span className="badge badge-submitted" style={{ fontSize: '10px', padding: '1px 5px' }}>CODE</span>
                                     )}
@@ -3445,15 +3430,13 @@ export default function StudentDashboard() {
                 </h3>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <a 
-                  href={`${previewDoc.url}&download=true`} 
+                <button
+                  type="button" onClick={() => handleDownloadFile({ ...previewDoc, original_filename: previewDoc.filename })}
                   className="btn btn-secondary" 
                   style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
-                  target="_blank" 
-                  rel="noreferrer"
                 >
                   <Download size={13} /> Download Original
-                </a>
+                </button>
                 <button 
                   type="button" 
                   onClick={handleCloseDocPreview} 
@@ -3479,20 +3462,18 @@ export default function StudentDashboard() {
                 <div style={{ margin: '24px auto', maxWidth: '600px', padding: '20px', background: '#fee2e2', border: '1px solid #f87171', borderRadius: '8px', color: '#991b1b', textAlign: 'center' }}>
                   <p style={{ fontWeight: 'bold', marginBottom: '8px' }}>Unable to display document directly</p>
                   <p style={{ fontSize: '13px', marginBottom: '16px' }}>{previewError}</p>
-                  <a 
-                    href={`${previewDoc.url}&download=true`} 
+                  <button
+                    type="button" onClick={() => handleDownloadFile({ ...previewDoc, original_filename: previewDoc.filename })}
                     className="btn btn-primary"
                     style={{ padding: '8px 16px', fontSize: '13px' }}
-                    target="_blank" 
-                    rel="noreferrer"
                   >
                     <Download size={14} style={{ marginRight: '6px' }} /> Download to view
-                  </a>
+                  </button>
                 </div>
               )}
 
               {/* PDF Preview: Native Browser Viewer via iframe */}
-              {previewDoc.type === 'pdf' && !previewError && (
+              {previewDoc.type === 'pdf' && previewDoc.url && !previewError && (
                 <iframe
                   src={previewDoc.url}
                   title={previewDoc.filename}
@@ -3516,7 +3497,7 @@ export default function StudentDashboard() {
               )}
 
               {/* IMAGE Preview */}
-              {previewDoc.type === 'image' && !previewError && (
+              {previewDoc.type === 'image' && previewDoc.url && !previewError && (
                 <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '24px', height: '100%', overflow: 'auto', background: '#090d16' }}>
                   <img 
                     src={previewDoc.url} 

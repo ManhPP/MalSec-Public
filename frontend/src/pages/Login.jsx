@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../App.jsx'
-import { 
-  ShieldAlert, Key, User, Cpu, ShieldCheck, Binary, Activity, 
+import {
+  ShieldAlert, Key, User, Cpu, ShieldCheck, Binary, Activity,
   Radar, Bug, AlertTriangle, Database, Zap, CheckCircle2, Lock
 } from 'lucide-react'
 
@@ -270,24 +270,20 @@ export default function Login() {
   const [rememberMe, setRememberMe] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  
+
   const { user, login } = useAuth()
   const navigate = useNavigate()
 
-  // Load Remembered Credentials from LocalStorage
+  // Load remembered username from LocalStorage
   useEffect(() => {
     try {
       const savedUser = localStorage.getItem('malsec_saved_username')
-      const savedPass = localStorage.getItem('malsec_saved_password')
       if (savedUser) {
         setUsername(savedUser)
         setRememberMe(true)
       }
-      if (savedPass) {
-        setPassword(atob(savedPass))
-      }
     } catch {
-      // Ignore if decoding fails
+      // Ignore if browser storage is unavailable
     }
   }, [])
 
@@ -320,15 +316,6 @@ export default function Login() {
       return
     }
 
-    // Handle Remember Password
-    if (rememberMe) {
-      localStorage.setItem('malsec_saved_username', username)
-      localStorage.setItem('malsec_saved_password', btoa(password))
-    } else {
-      localStorage.removeItem('malsec_saved_username')
-      localStorage.removeItem('malsec_saved_password')
-    }
-
     setError('')
     setSubmitting(true)
 
@@ -345,6 +332,12 @@ export default function Login() {
 
       if (!response.ok) {
         throw new Error(data.detail || 'Authentication failed')
+      }
+
+      if (rememberMe) {
+        localStorage.setItem('malsec_saved_username', data.username)
+      } else {
+        localStorage.removeItem('malsec_saved_username')
       }
 
       // Store session in AuthContext
@@ -377,7 +370,7 @@ export default function Login() {
 
       {/* Centered Clean Login Card */}
       <div className="login-card-interactive">
-        
+
         {/* Animated Radar Sweep & Logo */}
         <div style={{ textAlign: 'center', marginBottom: '22px' }}>
           <div className="radar-logo-wrapper">
@@ -453,7 +446,7 @@ export default function Login() {
             />
           </div>
 
-          {/* Remember Password Checkbox */}
+          {/* Remember Me Checkbox */}
           <div style={{
             display: 'flex',
             alignItems: 'center',
@@ -480,7 +473,7 @@ export default function Login() {
                   cursor: 'pointer'
                 }}
               />
-              <span>Remember password</span>
+              <span>Remember me</span>
             </label>
 
             <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>

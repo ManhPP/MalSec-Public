@@ -12,8 +12,7 @@ from app.database import get_db
 from app.models import Lab, User, Submission, AuditLog, Class
 from app.schemas import SubmissionOut, GradeSubmissionSchema
 from app.security import (
-    require_student, require_lecturer, get_current_user, require_any_user,
-    require_any_user_flexible, require_lecturer_flexible
+    require_student, require_lecturer, get_current_user, require_any_user
 )
 from app.services.file_service import FileService
 from app.services.plagiarism import PlagiarismService
@@ -534,7 +533,7 @@ def grade_submission(
 def export_grades_csv(
     lab_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_lecturer_flexible)
+    current_user: User = Depends(require_lecturer)
 ):
     """API Xuất bảng điểm lớp học ra file CSV theo chuẩn định dạng Phòng đào tạo"""
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
@@ -588,7 +587,7 @@ def bulk_download_submissions(
     lab_id: int,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_lecturer_flexible)
+    current_user: User = Depends(require_lecturer)
 ):
     """API Tải về toàn bộ bài nộp của cả lớp được đóng gói trong một file .zip duy nhất (Minh chứng đào tạo)"""
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
@@ -659,7 +658,7 @@ def bulk_download_submissions(
 def get_submission_file(
     path: str,
     download: bool = False,
-    current_user: User = Depends(require_any_user_flexible),
+    current_user: User = Depends(require_any_user),
     db: Session = Depends(get_db)
 ):
     """API để xem hoặc tải tệp đính kèm (Yêu cầu đăng nhập, chống Path Traversal)"""
