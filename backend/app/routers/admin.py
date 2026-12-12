@@ -204,6 +204,9 @@ def upload_vm_tool_file(
     """API Upload file công cụ/mã độc mới lên ổ đĩa chia sẻ D:\ (kho chung hoặc kho riêng)"""
     from app.services.iso_tool_service import IsoToolService
     try:
+        scope = IsoToolService._sanitize_scope(scope)
+        if scope == "common":
+            IsoToolService.lock_common_file(db, IsoToolService.normalize_upload_filename(file.filename))
         result = IsoToolService.upload_file(file, scope=scope)
         
         # Cập nhật record owner trong CSDL
@@ -250,6 +253,10 @@ def delete_vm_tool_file(
     """API Xóa file khỏi ổ đĩa chia sẻ D:\ (kho chung hoặc kho riêng)"""
     from app.services.iso_tool_service import IsoToolService
     try:
+        scope = IsoToolService._sanitize_scope(scope)
+        filename = IsoToolService.normalize_delete_filename(filename)
+        if scope == "common":
+            IsoToolService.lock_common_file(db, filename)
         IsoToolService.delete_file(filename, scope=scope)
         
         db.query(VmToolFile).filter(

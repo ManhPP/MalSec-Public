@@ -1,10 +1,14 @@
+import hashlib
 import os
 import subprocess
 import json
 import re
-import time
+import shlex
+from tempfile import NamedTemporaryFile
 from typing import List, Dict, Any
 from fastapi import UploadFile, HTTPException
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 from app.config import settings
 from app.logging_config import logger
 from app.services.pve_ssh import pve_ssh_host_key_options
@@ -59,6 +63,39 @@ class IsoToolService:
             return PVE_TOOLS_DIR
         lecturer_name = safe_scope.replace("lecturer_", "", 1)
         return f"{PVE_TOOLS_DIR}/lecturers/{lecturer_name}"
+
+    @staticmethod
+    def normalize_upload_filename(filename: str | None) -> str:
+        safe_name = re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(filename or ""))
+        if not safe_name or safe_name.startswith('.'):
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        return safe_name
+
+    @staticmethod
+    def normalize_delete_filename(filename: str) -> str:
+        safe_name = re.sub(r'[^A-Za-z0-9_.-]', '', filename)
+        if not safe_name or ".." in safe_name:
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        return safe_name
+
+    @staticmethod
+    def lock_common_file(db: Session, filename: str) -> None:
+        """Serialize common-file mutations until the caller commits or rolls back."""
+        digest = hashlib.sha256(f"vm_tool_files:common:{filename}".encode("utf-8")).digest()
+        lock_key = int.from_bytes(digest[:8], "big", signed=True)
+        db.execute(text("SELECT pg_advisory_xact_lock(CAST(:key AS BIGINT))"), {"key": lock_key})
+
+    @staticmethod
+    def file_exists(filename: str, scope: str) -> bool:
+        """Check the target without changing the remote directory."""
+        filename = IsoToolService.normalize_upload_filename(filename)
+        path = shlex.quote(f"{IsoToolService.get_target_dir(scope)}/{filename}")
+        result = IsoToolService._run_pve_ssh_command(
+            f"if [ -e {path} ] || [ -L {path} ]; then printf present; else printf missing; fi"
+        ).strip()
+        if result not in {"present", "missing"}:
+            raise RuntimeError("Unexpected response checking the target tool file")
+        return result == "present"
 
     @staticmethod
     def list_files(scope: str | None = "common") -> List[Dict[str, Any]]:
@@ -147,17 +184,14 @@ class IsoToolService:
     @staticmethod
     def upload_file(upload_file: UploadFile, scope: str | None = "common") -> Dict[str, Any]:
         """Tải file từ Admin/Lecturer lên thư mục chung hoặc thư mục riêng của giảng viên trên Proxmox"""
-        orig_name = os.path.basename(upload_file.filename)
-        safe_name = re.sub(r'[^A-Za-z0-9_.-]', '_', orig_name)
-        if not safe_name or safe_name.startswith('.'):
-            raise HTTPException(status_code=400, detail="Invalid filename")
-
+        safe_name = IsoToolService.normalize_upload_filename(upload_file.filename)
         target_dir = IsoToolService.get_target_dir(scope)
         safe_scope = IsoToolService._sanitize_scope(scope)
 
-        temp_local_path = f"/tmp/upload_{int(time.time())}_{safe_name}"
+        temp_local_path = None
         try:
-            with open(temp_local_path, "wb") as f:
+            with NamedTemporaryFile(prefix="vm-tool-", delete=False) as f:
+                temp_local_path = f.name
                 while chunk := upload_file.file.read(1024 * 1024):
                     f.write(chunk)
 
@@ -190,15 +224,13 @@ class IsoToolService:
                 "message": f"Successfully uploaded {safe_name} to {safe_scope} workspace"
             }
         finally:
-            if os.path.exists(temp_local_path):
+            if temp_local_path is not None:
                 os.remove(temp_local_path)
 
     @staticmethod
     def delete_file(filename: str, scope: str | None = "common") -> None:
         """Xóa file khỏi kho chung hoặc kho riêng giảng viên"""
-        safe_name = re.sub(r'[^A-Za-z0-9_.-]', '', filename)
-        if not safe_name or "/" in safe_name or ".." in safe_name:
-            raise HTTPException(status_code=400, detail="Invalid filename")
+        safe_name = IsoToolService.normalize_delete_filename(filename)
 
         target_dir = IsoToolService.get_target_dir(scope)
         safe_scope = IsoToolService._sanitize_scope(scope)

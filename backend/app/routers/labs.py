@@ -1360,16 +1360,31 @@ def upload_my_vm_tool_file(
     current_user: User = Depends(require_lecturer)
 ):
     """API Upload file vào không gian riêng hoặc không gian chung của Giảng viên"""
+    from sqlalchemy.orm.exc import MultipleResultsFound
     from app.services.iso_tool_service import IsoToolService
     try:
         resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
-        result = IsoToolService.upload_file(file, scope=resolved_scope)
-        
-        # Lưu hoặc cập nhật record người sở hữu trong CSDL
-        existing_rec = db.query(VmToolFile).filter(
-            VmToolFile.filename == result['filename'],
+        filename = IsoToolService.normalize_upload_filename(file.filename)
+        if resolved_scope == "common":
+            IsoToolService.lock_common_file(db, filename)
+
+        records = db.query(VmToolFile).filter(
+            VmToolFile.filename == filename,
             VmToolFile.scope == resolved_scope
-        ).first()
+        )
+        if resolved_scope == "common" and current_user.role != "admin":
+            try:
+                existing_rec = records.one_or_none()
+            except MultipleResultsFound as exc:
+                raise HTTPException(status_code=409, detail="Chủ sở hữu của tệp trong kho chung không rõ ràng.") from exc
+            if existing_rec is not None and existing_rec.uploaded_by_id != current_user.id:
+                raise HTTPException(status_code=403, detail="Bạn không có quyền ghi đè tệp này trong kho chung.")
+            if existing_rec is None and IsoToolService.file_exists(filename, scope=resolved_scope):
+                raise HTTPException(status_code=403, detail="Tệp trong kho chung chưa có chủ sở hữu được xác nhận.")
+        else:
+            existing_rec = records.first()
+
+        result = IsoToolService.upload_file(file, scope=resolved_scope)
 
         if existing_rec:
             existing_rec.uploaded_by_id = current_user.id
@@ -1411,6 +1426,9 @@ def delete_my_vm_tool_file(
     from app.services.iso_tool_service import IsoToolService
     try:
         resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
+        filename = IsoToolService.normalize_delete_filename(filename)
+        if resolved_scope == "common":
+            IsoToolService.lock_common_file(db, filename)
         
         # Kiểm tra quyền: nếu là không gian chung và user không phải admin
         if resolved_scope == "common" and current_user.role != "admin":
