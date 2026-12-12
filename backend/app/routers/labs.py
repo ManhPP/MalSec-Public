@@ -917,7 +917,7 @@ def rollback_vm_session(
     if configuration is None:
         raise HTTPException(status_code=404, detail="Cấu hình máy không thuộc bài lab")
 
-    from app.services.vm_service import VMProvisionError, rollback_student_vm
+    from app.services.vm_service import VMProvisionError, WorkspaceArchiveMismatch, rollback_student_vm
     try:
         success = rollback_student_vm(
             student_username=current_user.username,
@@ -925,6 +925,8 @@ def rollback_vm_session(
             lab_vm_id=lab_vm_id,
             is_exam_mode=bool(lab.is_exam_mode and configuration.is_exam_submission_vm),
         )
+    except WorkspaceArchiveMismatch as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except VMProvisionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"message": "Đã gửi yêu cầu khôi phục máy ảo về bản sạch thành công", "success": success}

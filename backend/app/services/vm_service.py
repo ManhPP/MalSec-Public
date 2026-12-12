@@ -74,21 +74,75 @@ class VMProvisionError(RuntimeError):
     """Raised when Proxmox creates no usable student VM."""
 
 
+class WorkspaceArchiveMismatch(VMProvisionError):
+    """Raised when a rollback archive has the wrong source or SHA-256."""
+
+
+class WorkspaceManifest(TypedDict):
+    student_username: str
+    lab_id: int
+    lab_vm_id: int
+    sha256: str
+
+
 def _workspace_archive(student_username: str, lab_id: int) -> Path:
     if any(char in student_username for char in ("/", "\\", ":", "\0")):
         raise VMProvisionError("Invalid username for Exam_Workspace storage")
     return Path(settings.UPLOAD_DIR) / "exam_workspaces" / f"lab_{lab_id}" / f"student_{student_username}_workspace.zip"
 
 
-def _workspace_pending(path: Path, lab_vm_id: int | None = None) -> str | None:
+def _workspace_pending(path: Path, lab_vm_id: int | None = None) -> tuple[str | None, WorkspaceManifest | None]:
     try:
-        machine_id, _, phase = path.read_text(encoding="ascii").partition(":")
+        marker, _, manifest = path.read_text(encoding="ascii").partition("\n")
     except FileNotFoundError:
-        return None
+        return None, None
+    machine_id, _, phase_marker = marker.partition(":")
+    phase, _, version = phase_marker.partition(":")
     if (not machine_id.isdecimal() or phase not in {"deleting", "restore", "initialize"}
-            or (lab_vm_id is not None and machine_id != str(lab_vm_id))):
+            or version not in {"", "2"}):
         raise VMProvisionError("Exam_Workspace recovery does not match this VM configuration")
-    return phase
+    if lab_vm_id is not None and machine_id != str(lab_vm_id):
+        raise WorkspaceArchiveMismatch("Exam_Workspace recovery belongs to another VM configuration")
+    # TC-071 markers already on disk have no version or manifest.
+    if not version:
+        return phase, None
+    data = json.loads(manifest) if manifest else None
+    if not isinstance(data, dict):
+        raise WorkspaceArchiveMismatch("Exam_Workspace archive manifest is missing")
+    return phase, data
+
+
+def _save_workspace_pending(
+    path: Path, lab_vm_id: int, phase: str, manifest: WorkspaceManifest
+) -> None:
+    _save_workspace_file(path, f"{lab_vm_id}:{phase}:2\n{json.dumps(manifest)}".encode("ascii"))
+
+
+def _workspace_snapshot(archive: Path, manifest: WorkspaceManifest) -> Path:
+    digest = manifest.get("sha256") if isinstance(manifest, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise WorkspaceArchiveMismatch("Invalid Exam_Workspace archive SHA-256")
+    return archive.with_suffix(f".{digest}.rollback.zip")
+
+
+def _verify_workspace_archive(
+    zip_bytes: bytes, manifest: WorkspaceManifest, student_username: str, lab_id: int, lab_vm_id: int
+) -> None:
+    if not isinstance(manifest, dict) or (
+        manifest.get("student_username"), manifest.get("lab_id"), manifest.get("lab_vm_id")
+    ) != (student_username, lab_id, lab_vm_id):
+        raise WorkspaceArchiveMismatch("Exam_Workspace archive belongs to another workspace")
+    if hashlib.sha256(zip_bytes).hexdigest() != manifest.get("sha256"):
+        raise WorkspaceArchiveMismatch("Exam_Workspace archive SHA-256 does not match")
+
+
+def _remove_workspace_snapshot(archive: Path, manifest: WorkspaceManifest, *, keep: Path | None = None) -> None:
+    try:
+        snapshot = _workspace_snapshot(archive, manifest)
+        if snapshot != keep:
+            snapshot.unlink(missing_ok=True)
+    except (OSError, WorkspaceArchiveMismatch):
+        logger.warning("[EXAM_WORKSPACE] Could not remove rollback snapshot for %s", archive)
 
 
 def _save_workspace_file(path: Path, content: bytes) -> None:
@@ -440,14 +494,18 @@ def provision_student_vm(
                 (config["lab_vm_id"] for config in vm_configs if is_exam_mode and config["is_exam_submission_vm"]),
                 None,
             )
-            pending = _workspace_archive(student_username, lab_id).with_suffix(".pending") if exam_vm_id is not None else None
-            phase = _workspace_pending(pending, exam_vm_id) if pending is not None else None
+            archive = _workspace_archive(student_username, lab_id) if exam_vm_id is not None else None
+            pending = archive.with_suffix(".pending") if archive is not None else None
+            phase, manifest = _workspace_pending(pending, exam_vm_id) if pending is not None else (None, None)
             if phase == "deleting":
                 # The old VM must be gone before any replacement can be created.
                 if _find_student_vm(resources, student_username, lab_id, exam_vm_id):
                     raise VMProvisionError("Exam VM rollback is incomplete. Retry the rollback first.")
                 phase = "restore"
-                _save_workspace_file(pending, f"{exam_vm_id}:{phase}".encode("ascii"))
+                if manifest is None:
+                    _save_workspace_file(pending, f"{exam_vm_id}:{phase}".encode("ascii"))
+                else:
+                    _save_workspace_pending(pending, exam_vm_id, phase, manifest)
             missing = []
             allocation_resources = list(resources)
             for config in vm_configs:
@@ -581,9 +639,14 @@ def provision_student_vm(
                               "to finish booting...", flush=True)
                         time.sleep(settings.VM_BOOT_WAIT_SECONDS)
                 if restore_workspace and phase is not None:
-                    if not restore_vm_workspace(new_vmid, student_username, lab_id, backup_required=phase == "restore"):
+                    if not restore_vm_workspace(
+                        new_vmid, student_username, lab_id, backup_required=phase == "restore",
+                        lab_vm_id=exam_vm_id, manifest=manifest,
+                    ):
                         raise VMProvisionError("Could not restore Exam_Workspace. Retry connecting to the VM.")
                     pending.unlink()
+                    if manifest is not None:
+                        _remove_workspace_snapshot(archive, manifest)
                 if protocol.lower() == "rdp" or port == 3389:
                     _ensure_fakenet_rdp_whitelist(proxmox, node, new_vmid)
                 logger.info(f"[VM_ORCHESTRATION] VM_ONLINE | User: {student_username} | VMID: {new_vmid} | "
@@ -796,15 +859,19 @@ def rollback_student_vm(student_username: str, lab_id: int, lab_vm_id: int, is_e
                     if is_exam_mode:
                         archive = _workspace_archive(student_username, lab_id)
                         pending = archive.with_suffix(".pending")
-                        phase = _workspace_pending(pending, lab_vm_id)
+                        phase, manifest = _workspace_pending(pending, lab_vm_id)
                         if phase in {"restore", "initialize"}:
                             raise VMProvisionError("Finish Exam_Workspace recovery before rolling back again")
                         if status == "running":
-                            backup_vm_workspace(target_vmid, student_username, lab_id, for_rollback=True)
-                            _save_workspace_file(pending, f"{lab_vm_id}:deleting".encode("ascii"))
+                            backup_vm_workspace(target_vmid, student_username, lab_id, rollback_lab_vm_id=lab_vm_id)
                         elif status == "stopped" and phase == "deleting":
                             # A previous attempt stopped this VM after saving its backup.
-                            _workspace_zip_has_files(archive.read_bytes())
+                            if manifest is None:
+                                zip_bytes = archive.read_bytes()
+                            else:
+                                zip_bytes = _workspace_snapshot(archive, manifest).read_bytes()
+                                _verify_workspace_archive(zip_bytes, manifest, student_username, lab_id, lab_vm_id)
+                            _workspace_zip_has_files(zip_bytes)
                         else:
                             raise VMProvisionError("Cannot verify an Exam_Workspace backup for this VM")
 
@@ -1198,11 +1265,14 @@ $ws = Join-Path $desk 'Exam_Workspace'
 """
 
 
-def backup_vm_workspace(vmid: int, student_username: str, lab_id: int, *, for_rollback: bool = False) -> Optional[str]:
+def backup_vm_workspace(
+    vmid: int, student_username: str, lab_id: int, *, rollback_lab_vm_id: int | None = None
+) -> Optional[str]:
     """Save the exam workspace ZIP. Rollback requires a verified backup, even when empty."""
     ps_script = _WORKSPACE_PS + r"""
+$backupSource = [Console]::In.ReadToEnd()
 if (-not (Test-Path -LiteralPath $ws -PathType Container)) {
-    if ($createMissing) { New-Item -ItemType Directory -Path $ws -Force | Out-Null }
+    if (-not $backupSource) { New-Item -ItemType Directory -Path $ws -Force | Out-Null }
     Write-Output "NO_WORKSPACE"
     exit
 }
@@ -1215,46 +1285,84 @@ $files = $entries | Where-Object {
     -not $_.PSIsContainer -and
     ($_.DirectoryName -ne $ws -or $_.Name -notin @('Instructions.txt', 'HuongDan_NopBai.txt'))
 }
-if ($files) {
-    $zipPath = "C:\Windows\Temp\ws_backup_$((Get-Date).Ticks).zip"
-    try {
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::CreateFromDirectory($ws, $zipPath)
-        [Convert]::ToBase64String([IO.File]::ReadAllBytes($zipPath))
-    } finally {
-        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    }
-} else {
+if (-not $files -and -not $backupSource) {
     Write-Output "EMPTY_WORKSPACE"
+    exit
+}
+$zipPath = "C:\Windows\Temp\ws_backup_$((Get-Date).Ticks).zip"
+try {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ($files) {
+        [IO.Compression.ZipFile]::CreateFromDirectory($ws, $zipPath)
+    } else {
+        $emptyZip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
+        $emptyZip.Dispose()
+    }
+    if ($backupSource) {
+        $manifest = ConvertFrom-Json -InputObject $backupSource
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        $zipStream = [IO.File]::OpenRead($zipPath)
+        try {
+            $sha256 = [BitConverter]::ToString($hasher.ComputeHash($zipStream)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $zipStream.Dispose()
+            $hasher.Dispose()
+        }
+        $manifest | Add-Member -NotePropertyName sha256 -NotePropertyValue $sha256
+        @{
+            manifest = $manifest
+            archive = [Convert]::ToBase64String([IO.File]::ReadAllBytes($zipPath))
+        } | ConvertTo-Json -Depth 3 -Compress
+    } else {
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($zipPath))
+    }
+} finally {
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 }
 """
-    create_missing = "$false" if for_rollback else "$true"
+    for_rollback = rollback_lab_vm_id is not None
     # Rollback already holds the lock. Submission must not replace a backup awaiting restore.
     lock = nullcontext() if for_rollback else _get_provision_lock(student_username, lab_id)
     try:
         with lock:
             path = _workspace_archive(student_username, lab_id)
-            if not for_rollback and _workspace_pending(path.with_suffix(".pending")) is not None:
+            pending = path.with_suffix(".pending")
+            phase, previous_manifest = _workspace_pending(pending, rollback_lab_vm_id)
+            if not for_rollback and phase is not None:
                 raise VMProvisionError("Exam_Workspace recovery is pending")
-            output = _run_workspace_script(vmid, f"$createMissing = {create_missing}\n" + ps_script)
-            if output == "EMPTY_WORKSPACE":
-                if not for_rollback:
-                    return None
-                empty_zip = io.BytesIO()
-                with ZipFile(empty_zip, "w"):
-                    pass
-                zip_bytes = empty_zip.getvalue()
-            elif output == "NO_WORKSPACE":
-                if not for_rollback:
-                    return None
-                raise VMProvisionError("Exam_Workspace directory was not found in the guest")
+            source = {
+                "student_username": student_username, "lab_id": lab_id, "lab_vm_id": rollback_lab_vm_id,
+            }
+            output = _run_workspace_script(vmid, ps_script, json.dumps(source) if for_rollback else "")
+            if for_rollback:
+                if output == "NO_WORKSPACE":
+                    raise VMProvisionError("Exam_Workspace directory was not found in the guest")
+                receipt = json.loads(output)
+                manifest = receipt.get("manifest")
+                zip_bytes = base64.b64decode(receipt["archive"], validate=True)
+                _verify_workspace_archive(zip_bytes, manifest, student_username, lab_id, rollback_lab_vm_id)
+                _workspace_zip_has_files(zip_bytes)
+                # Keep the previous backup until the verified snapshot is restored.
+                snapshot = _workspace_snapshot(path, manifest)
+                _save_workspace_file(snapshot, zip_bytes)
+                _save_workspace_pending(pending, rollback_lab_vm_id, "deleting", manifest)
+                if previous_manifest is not None:
+                    _remove_workspace_snapshot(path, previous_manifest, keep=snapshot)
+                path = snapshot
             else:
+                if output in {"EMPTY_WORKSPACE", "NO_WORKSPACE"}:
+                    return None
                 zip_bytes = base64.b64decode(output, validate=True)
                 if not _workspace_zip_has_files(zip_bytes):
                     raise VMProvisionError("Guest did not produce an Exam_Workspace backup")
-            _save_workspace_file(path, zip_bytes)
+                _save_workspace_file(path, zip_bytes)
             logger.info(f"[EXAM_WORKSPACE] Saved {len(zip_bytes)} bytes from VM {vmid} to {path}")
             return str(path)
+    except WorkspaceArchiveMismatch:
+        if for_rollback:
+            raise
+        return None
     except Exception as e:
         logger.error(f"[EXAM_WORKSPACE] Error backing up workspace from VM {vmid}: {e}")
         if for_rollback:
@@ -1262,7 +1370,10 @@ if ($files) {
         return None
 
 
-def restore_vm_workspace(vmid: int, student_username: str, lab_id: int, *, backup_required: bool = False) -> bool:
+def restore_vm_workspace(
+    vmid: int, student_username: str, lab_id: int, *, backup_required: bool = False,
+    lab_vm_id: int | None = None, manifest: WorkspaceManifest | None = None,
+) -> bool:
     """Restore the saved ZIP, or initialize the workspace if this is an ordinary first boot."""
     ps_script = _WORKSPACE_PS + r"""
 $b64 = [Console]::In.ReadToEnd().Trim()
@@ -1300,18 +1411,23 @@ if ($b64) { Write-Output "RESTORED_OK" } else { Write-Output "INITIALIZED_DIR" }
 """
     try:
         path = _workspace_archive(student_username, lab_id)
+        source = _workspace_snapshot(path, manifest) if manifest is not None else path
         try:
-            backup = path.read_bytes()
+            backup = source.read_bytes()
         except FileNotFoundError:
-            if backup_required:
+            if backup_required or manifest is not None:
                 raise VMProvisionError("Exam_Workspace backup is missing")
             backup = None
+        if manifest is not None:
+            _verify_workspace_archive(backup, manifest, student_username, lab_id, lab_vm_id)
         zip_b64 = ""
         if backup is not None and _workspace_zip_has_files(backup):
             zip_b64 = base64.b64encode(backup).decode("ascii")
         expected = "RESTORED_OK" if zip_b64 else "INITIALIZED_DIR"
         if _run_workspace_script(vmid, ps_script, zip_b64) != expected:
             raise VMProvisionError(f"Guest did not confirm {expected}")
+        if manifest is not None:
+            _save_workspace_file(path, backup)
         logger.info(f"[EXAM_WORKSPACE] {expected} for {student_username} on VM {vmid}")
         return True
     except Exception as e:
