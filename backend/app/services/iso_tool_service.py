@@ -7,6 +7,7 @@ from typing import List, Dict, Any
 from fastapi import UploadFile, HTTPException
 from app.config import settings
 from app.logging_config import logger
+from app.services.pve_ssh import pve_ssh_host_key_options
 from app.services.vm_service import get_pve_client
 
 PVE_SSH_HOST = getattr(settings, "PVE_SSH_HOST", settings.PVE_API_HOST)
@@ -22,7 +23,7 @@ class IsoToolService:
         ssh_cmd = [
             "ssh",
             "-i", PVE_SSH_KEY,
-            "-o", "StrictHostKeyChecking=accept-new",
+            *pve_ssh_host_key_options(),
             "-o", "ConnectTimeout=10",
             f"{PVE_SSH_USER}@{PVE_SSH_HOST}",
             cmd
@@ -169,7 +170,7 @@ class IsoToolService:
             scp_cmd = [
                 "scp",
                 "-i", PVE_SSH_KEY,
-                "-o", "StrictHostKeyChecking=accept-new",
+                *pve_ssh_host_key_options(),
                 "-o", "ConnectTimeout=10",
                 temp_local_path,
                 f"{PVE_SSH_USER}@{PVE_SSH_HOST}:{target_dir}/{safe_name}"

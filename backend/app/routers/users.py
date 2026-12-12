@@ -100,23 +100,6 @@ def update_user(
         user.email = user_data.email
     if user_data.is_active is not None:
         user.is_active = user_data.is_active
-        if not user.is_active and user.role == "student":
-            from app.services.vm_service import get_pve_client, control_student_vm, _is_vm_owned_by_student
-            proxmox = get_pve_client()
-            if proxmox:
-                try:
-                    resources = proxmox.cluster.resources.get(type="vm")
-                    for res in resources:
-                        vmid = int(res.get("vmid", -1))
-                        status_vm = res.get("status")
-                        vm_name = res.get("name", "")
-                        if status_vm == "running" and _is_vm_owned_by_student(vm_name, user.username):
-                            try:
-                                control_student_vm(vmid, "stop")
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
     if user_data.password is not None and user_data.password != "":
         user.password_hash = get_password_hash(user_data.password)
         
@@ -132,6 +115,14 @@ def update_user(
     )
     db.add(log)
     db.commit()
+
+    if user_data.is_active is False and user.role == "student":
+        from app.services.vm_service import VMProvisionError, stop_scoped_student_vms
+
+        try:
+            stop_scoped_student_vms({user.username}, lab_ids=None)
+        except VMProvisionError as exc:
+            raise HTTPException(status_code=502, detail=f"Tài khoản đã bị vô hiệu hóa. {exc}") from exc
     
     return user
 

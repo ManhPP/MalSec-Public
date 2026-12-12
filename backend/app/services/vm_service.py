@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives import padding
 from app.config import settings
 from app.logging_config import logger
+from app.services.pve_ssh import pve_ssh_host_key_options
 
 if TYPE_CHECKING:
     from proxmoxer import ProxmoxAPI
@@ -1089,6 +1090,51 @@ def control_student_vm(
         return {"success": False, "message": f"Lỗi thao tác máy ảo {vmid}: {str(e)}"}
 
 
+def stop_scoped_student_vms(student_usernames: set[str], *, lab_ids: set[int] | None) -> int:
+    """Stop running VMs owned by the students. None means an account-wide stop."""
+    if not student_usernames or lab_ids == set():
+        return 0
+
+    proxmox = get_pve_client()
+    if not proxmox:
+        logger.error("[VM_RECLAIM] Proxmox client unavailable")
+        raise VMProvisionError("Không thể kết nối Proxmox để kiểm tra máy ảo cần dừng.")
+    try:
+        resources = proxmox.cluster.resources.get(type="vm")
+    except Exception as exc:
+        logger.error("[VM_RECLAIM] Failed to list Proxmox VMs", exc_info=True)
+        raise VMProvisionError("Không thể đọc danh sách máy ảo cần dừng.") from exc
+
+    stopped_count = 0
+    failed_vmids = []
+    for vm in resources:
+        if vm.get("status") != "running":
+            continue
+        name = vm.get("name") or ""
+        match = re.match(r"^lab-(\d+)-vm-(\d+)-", name)
+        if not match:
+            continue
+        lab_id, lab_vm_id = map(int, match.groups())
+        if lab_ids is not None and lab_id not in lab_ids:
+            continue
+        if not any(name == _student_vm_name(student, lab_id, lab_vm_id) for student in student_usernames):
+            continue
+
+        vmid = int(vm["vmid"])
+        result = control_student_vm(vmid, "stop", allowed_vm_names={name})
+        if result["success"]:
+            stopped_count += 1
+        else:
+            failed_vmids.append(vmid)
+            logger.warning("[VM_RECLAIM] Stop failed for VM %s: %s", vmid, result.get("message"))
+
+    if failed_vmids:
+        raise VMProvisionError(
+            f"Đã dừng {stopped_count} VM. Chưa dừng được {len(failed_vmids)} VM. Vui lòng thử lại."
+        )
+    return stopped_count
+
+
 def clean_orphaned_student_vms(active_lab_ids: List[int]) -> Dict[str, Any]:
     """Clean orphaned Malsec groups (including empty ones); report VM counts as before."""
     proxmox = get_pve_client()
@@ -1160,7 +1206,7 @@ def capture_vm_screenshot(vmid: int) -> bytes:
         node_ip = _vm_ssh_host(vmid)
         ssh_cmd = [
             "ssh", "-i", getattr(settings, "PVE_SSH_KEY", "/root/.ssh/id_pve_sync"),
-            "-o", "StrictHostKeyChecking=accept-new",
+            *pve_ssh_host_key_options(),
             "-o", "ConnectTimeout=10",
             f"root@{node_ip}",
             pve_cmd
@@ -1220,12 +1266,14 @@ $dest = Join-Path $desk '{filename}'
         node_ip = _vm_ssh_host(vmid)
         remote_ssh = [
             "ssh", "-i", getattr(settings, "PVE_SSH_KEY", "/root/.ssh/id_pve_sync"),
-            "-o", "StrictHostKeyChecking=accept-new",
+            *pve_ssh_host_key_options(),
             "-o", "ConnectTimeout=10",
             f"root@{node_ip}",
             pve_exec_cmd
         ]
         res = subprocess.run(remote_ssh, input=b64_str, capture_output=True, text=True, timeout=20)
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or "SSH screenshot save failed")
         logger.info(f"[SCREENSHOT] Saved {filename} to VM {vmid} Desktop. Output: {res.stdout.strip()}")
         return {
             "success": True,
@@ -1243,7 +1291,7 @@ def _run_workspace_script(vmid: int, script: str, script_input: str = "") -> str
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     command = [
         "ssh", "-i", getattr(settings, "PVE_SSH_KEY", "/root/.ssh/id_pve_sync"),
-        "-o", "StrictHostKeyChecking=accept-new",
+        *pve_ssh_host_key_options(),
         "-o", "ConnectTimeout=10",
         f"root@{_vm_ssh_host(vmid)}",
         f"qm guest exec {vmid} --pass-stdin 1 powershell -- -NoProfile -EncodedCommand {encoded}",

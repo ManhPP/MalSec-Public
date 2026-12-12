@@ -65,6 +65,7 @@ services:
       PVE_SSH_HOST: "${PVE_SSH_HOST:?PVE_SSH_HOST is required}"
       PVE_SSH_USER: "${PVE_SSH_USER:?PVE_SSH_USER is required}"
       PVE_SSH_KEY: "${PVE_SSH_KEY:?PVE_SSH_KEY is required}"
+      PVE_SSH_KNOWN_HOSTS: "${PVE_SSH_KNOWN_HOSTS:-/root/.ssh/known_hosts}"
       TEMPLATE_VMID_MIN: "${TEMPLATE_VMID_MIN:?TEMPLATE_VMID_MIN is required}"
       TEMPLATE_VMID_MAX: "${TEMPLATE_VMID_MAX:?TEMPLATE_VMID_MAX is required}"
       STUDENT_VMID_MIN: "${STUDENT_VMID_MIN:?STUDENT_VMID_MIN is required}"

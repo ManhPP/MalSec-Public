@@ -837,6 +837,8 @@ def get_or_create_vm_session(
         ).first()
         if not belongs:
             raise HTTPException(status_code=403, detail="Bạn không thuộc lớp học phần chứa bài lab này")
+        if belongs.is_blocked:
+            raise HTTPException(status_code=403, detail="Lớp học phần chứa bài lab này đang bị chặn")
 
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="Bài lab này không yêu cầu máy ảo thực hành")
