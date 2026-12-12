@@ -22,7 +22,7 @@ export default function GuacamoleWorkspace({ sessions, activeId, onSelect, activ
     setReady(false)
     setError('')
     if (!base || !first) return () => controller.abort()
-    bootstrapGuacamole(firstUrl, controller.signal)
+    bootstrapGuacamole(firstUrl, controller.signal, first.guacamole_auth)
       .then(() => { if (!controller.signal.aborted) setReady(true) })
       .catch(err => { if (!controller.signal.aborted) setError(err.message || 'Guacamole authentication failed') })
     return () => controller.abort()

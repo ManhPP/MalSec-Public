@@ -3,19 +3,20 @@ import shutil
 import zipfile
 import uuid
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File, Query, Form
+from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File, Query, Form, Header
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Dict, Any, Optional
 from app.database import get_db
 from app.config import settings
 from app.logging_config import logger
-from app.models import Lab, LabVM, User, Class, AuditLog, VmToolFile, ExtensionRequest
+from app.models import Lab, LabVM, User, UserSession, Class, AuditLog, VmToolFile, ExtensionRequest
 from app.request_utils import get_client_ip
-from app.schemas import LabOut, LabCreate, LabUpdate, LabClone, ExtensionRequestCreate, ExtensionRequestRespond, ExtensionRequestBatchRespond, ExtensionRequestOut
-from app.security import require_lecturer, require_student, get_current_user, require_any_user
+from app.schemas import LabOut, LabCreate, LabUpdate, LabClone, ExtensionRequestCreate, ExtensionRequestRespond, ExtensionRequestBatchRespond, ExtensionRequestOut, VMLeasePayload
+from app.security import require_lecturer, require_student, get_current_user, get_current_session, require_any_user
 from app.services.file_service import FileService
 
 router = APIRouter(prefix="/labs", tags=["Labs"])
+
 
 def _filter_lab_attachments_for_user(lab: Lab, user: User) -> LabOut:
     """Nếu là sinh viên, lọc chỉ hiển thị các attachment_files mà sinh viên này được phép xem"""
@@ -818,13 +819,66 @@ def get_available_vm_tool_files(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@router.post("/{lab_id}/vm-lease")
+def acquire_vm_lease(
+    lab_id: int,
+    current_session: UserSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_any_user)
+):
+    """Cấp quyền sử dụng VM cho phiên đăng nhập hiện tại."""
+    from app.services.session_service import acquire_lease
+    return acquire_lease(db, current_user, current_session.id, lab_id)
+
+
+@router.post("/{lab_id}/vm-heartbeat")
+def vm_heartbeat(
+    lab_id: int,
+    payload: VMLeasePayload,
+    current_session: UserSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_any_user)
+):
+    """Gia hạn quyền VM thêm 90 giây khi nhận heartbeat hợp lệ."""
+    from app.services.session_service import heartbeat
+    return heartbeat(db, current_user, current_session.id, lab_id, payload.generation)
+
+
+@router.post("/{lab_id}/vm-lease/release")
+def release_vm_lease(
+    lab_id: int,
+    payload: VMLeasePayload,
+    current_session: UserSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_any_user)
+):
+    """Giải phóng quyền VM, dùng khi khởi tạo workspace thất bại."""
+    from app.services.session_service import release_lease, require_lease
+    require_lease(db, current_user, current_session.id, lab_id, payload.generation)
+    release_lease(db, current_user.id, current_session.id, payload.generation)
+    return {"released": True}
+
+
+def require_vm_access(
+    lab_id: int,
+    current_session: UserSession = Depends(get_current_session),
+    x_vm_lease: str = Header(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_any_user)
+) -> UserSession:
+    from app.services.session_service import require_lease
+    return require_lease(db, current_user, current_session.id, lab_id, x_vm_lease)
+
+
 @router.post("/{lab_id}/vm-session")
 def get_or_create_vm_session(
     lab_id: int,
+    current_session: UserSession = Depends(require_vm_access),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_user)
 ):
     """API Sinh máy ảo cho sinh viên và trả về URL nhúng Apache Guacamole (HMAC)"""
+    lease_generation = current_session.vm_generation
     from app.services.vm_service import VMProvisionError, provision_student_vm, generate_guacamole_auth_json_urls
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
@@ -856,6 +910,8 @@ def get_or_create_vm_session(
             student_username=current_user.username, lab_id=lab.id,
             vm_configs=vm_configs, is_exam_mode=getattr(lab, "is_exam_mode", False))
     except VMProvisionError as exc:
+        from app.services.session_service import release_lease
+        release_lease(db, current_user.id, current_session.id, lease_generation)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     sessions = []
     for configuration, config, (ip_address, vmid) in zip(definitions, vm_configs, provisioned):
@@ -872,14 +928,23 @@ def get_or_create_vm_session(
         disable_vm_copy=getattr(lab, "disable_vm_copy", False),
         disable_vm_paste=getattr(lab, "disable_vm_paste", False),
         is_exam_mode=getattr(lab, "is_exam_mode", False))
+    from app.services.session_service import bind_guacamole, release_lease
+    try:
+        auth, public_urls = bind_guacamole(db, current_user, current_session.id, lab_id, lease_generation, urls)
+    except Exception:
+        db.rollback()
+        release_lease(db, current_user.id, current_session.id, lease_generation)
+        raise
     for session in sessions:
-        session["guacamole_url"] = urls[session["lab_vm_id"]]
+        session["guacamole_url"] = public_urls[session["lab_vm_id"]]
+        session["guacamole_auth"] = auth
     result = {"status": "ready", "vms": sessions}
     return result
 
 @router.post("/{lab_id}/vm-rollback")
 def rollback_vm_session(
     lab_id: int,
+    current_session: UserSession = Depends(require_vm_access),
     lab_vm_id: int = Query(..., gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_user)
@@ -907,6 +972,7 @@ def rollback_vm_session(
 @router.post("/{lab_id}/vm-screenshot")
 def take_vm_screenshot(
     lab_id: int,
+    current_session: UserSession = Depends(require_vm_access),
     lab_vm_id: int = Query(..., gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_user)
@@ -952,6 +1018,7 @@ def take_vm_screenshot(
 @router.post("/{lab_id}/vm-exam-submit")
 def submit_exam_from_vm(
     lab_id: int,
+    current_session: UserSession = Depends(require_vm_access),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_student)
 ):

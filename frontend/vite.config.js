@@ -24,6 +24,14 @@ export default defineConfig(({ mode }) => {
       port,
       host: required(env, 'VITE_DEV_HOST'),
       proxy: {
+        '/guacamole': {
+          // For VM development, point VITE_API_PROXY_TARGET at LMS Nginx,
+          // which performs auth_request before forwarding to Guacamole.
+          target: required(env, 'VITE_API_PROXY_TARGET'),
+          changeOrigin: true,
+          secure: required(env, 'VITE_API_PROXY_SECURE') === 'true',
+          ws: true,
+        },
         '/api': {
           target: required(env, 'VITE_API_PROXY_TARGET'),
           changeOrigin: true,

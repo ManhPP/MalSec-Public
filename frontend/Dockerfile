@@ -22,6 +22,9 @@ RUN npm run build
 # Stage 2: Serve with Nginx
 FROM nginx:alpine
 
+# Fail the build if a replacement image lacks the VM authorization module.
+RUN nginx -V 2>&1 | grep -q -- --with-http_auth_request_module
+
 # Sao chép cấu hình Nginx tùy chỉnh để xử lý React Router SPA và proxy API
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 

@@ -8,9 +8,12 @@ from app.config import settings
 from app.database import engine, Base, SessionLocal
 from app.models import User
 from app.security import get_password_hash
-from app.routers import auth, users, classes, labs, submissions, admin, configuration, semesters, messages, community
+from app.routers import auth, users, classes, labs, submissions, admin, configuration, semesters, messages, community, guacamole
 from app.logging_config import setup_logging, logger
 from app.request_utils import get_client_ip, extract_user_from_request
+import threading
+from urllib.parse import parse_qsl, urlencode
+import re
 
 # Khởi tạo hệ thống logging
 setup_logging()
@@ -112,9 +115,11 @@ async def log_requests_middleware(request: Request, call_next):
     start_time = time.perf_counter()
     client_ip = get_client_ip(request)
     user_str = extract_user_from_request(request)
-    path = request.url.path
+    path = re.sub(r'(/guacamole/api/tokens/)[^/]+', r'\1[redacted]', request.url.path)
     method = request.method
-    query = f"?{request.url.query}" if request.url.query else ""
+    safe_query = urlencode([(key, '[redacted]' if key.lower() in {'token', 'data', 'guac_auth_token'} else value)
+                            for key, value in parse_qsl(request.url.query)])
+    query = f"?{safe_query}" if safe_query else ""
 
     try:
         response = await call_next(request)
@@ -204,6 +209,36 @@ app.include_router(configuration.router, prefix="/api")
 app.include_router(semesters.router, prefix="/api")
 app.include_router(messages.router, prefix="/api")
 app.include_router(community.router, prefix="/api")
+app.include_router(guacamole.router)
+
+
+_lease_worker_stop = threading.Event()
+_lease_worker = None
+
+
+@app.on_event("startup")
+def start_lease_cleanup():
+    global _lease_worker
+    from app.services.session_service import cleanup_expired
+    _lease_worker_stop.clear()
+
+    def run():
+        while not _lease_worker_stop.is_set():
+            try:
+                cleanup_expired()
+            except Exception:
+                logger.warning("[VM_LEASE] Cleanup unavailable; will retry")
+            _lease_worker_stop.wait(1)
+
+    _lease_worker = threading.Thread(target=run, daemon=True, name="vm-lease-cleanup")
+    _lease_worker.start()
+
+
+@app.on_event("shutdown")
+def stop_lease_cleanup():
+    _lease_worker_stop.set()
+    if _lease_worker:
+        _lease_worker.join(timeout=2)
 
 @app.get("/")
 def read_root():

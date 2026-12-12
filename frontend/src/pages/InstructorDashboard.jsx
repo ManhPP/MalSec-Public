@@ -2302,7 +2302,10 @@ export default function InstructorDashboard() {
       })
 
       const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Error updating student account')
+      if (!res.ok) {
+        const message = Array.isArray(data.detail) ? data.detail.map(error => error.msg).join('; ') : data.detail
+        throw new Error(message || 'Error updating student account')
+      }
 
       setSuccess('Student account updated successfully!')
       setShowStudentModal(false)

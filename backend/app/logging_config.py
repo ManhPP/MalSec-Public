@@ -2,6 +2,7 @@ import logging
 import sys
 import os
 import time
+import re
 from sqlalchemy import event
 from app.models import AuditLog
 
@@ -12,6 +13,15 @@ if hasattr(time, "tzset"):
 
 # Configure logger
 logger = logging.getLogger("malsec")
+
+
+class CredentialURLFilter(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        message = re.sub(r'(?i)((?:token|data|GUAC_AUTH_TOKEN)=)[^&\s"\']+', r'\1[redacted]', message)
+        message = re.sub(r'(/guacamole/api/tokens/)[^/?\s"\']+', r'\1[redacted]', message)
+        record.msg, record.args = message, ()
+        return True
 
 def setup_logging():
     """Configure structured logging for MalSec."""
@@ -26,6 +36,7 @@ def setup_logging():
     
     # Configure malsec logger
     logger.setLevel(logging.INFO)
+    logger.addFilter(CredentialURLFilter())
     if not logger.handlers:
         logger.addHandler(handler)
         
@@ -33,6 +44,8 @@ def setup_logging():
     logging.getLogger("passlib").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("asyncio").setLevel(logging.WARNING)
+    for name in ('uvicorn.access', 'uvicorn.error'):
+        logging.getLogger(name).addFilter(CredentialURLFilter())
     
     logger.info("[SYSTEM] MalSec Logging System initialized successfully.")
 

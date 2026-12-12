@@ -23,14 +23,13 @@ function injector(frame) {
   return win?.angular?.element(win.document.body).injector()
 }
 
-export async function bootstrapGuacamole(url, signal) {
-  const data = new URLSearchParams(new URL(url, window.location.href).hash.split('?')[1]).get('data')
-  if (!data) throw new Error('Missing Guacamole session credentials')
+export async function bootstrapGuacamole(url, signal, issuedAuth) {
+  if (!issuedAuth?.authToken) throw new Error('Missing Guacamole session credentials')
   // Authenticate BEFORE mounting any iframe. Otherwise Guacamole's own initial
   // token refresh can race this request or auto-open an old single connection.
   const response = await fetch(new URL('api/tokens', guacamoleBase(url)), {
     method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ data })
+    body: new URLSearchParams({ token: issuedAuth.authToken })
   })
   if (!response.ok) throw new Error(`Guacamole authentication failed (HTTP ${response.status}). Reload the VM session to retry.`)
   const auth = await response.json()

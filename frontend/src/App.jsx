@@ -14,13 +14,14 @@ const AuthContext = createContext(null)
 export const useAuth = () => useContext(AuthContext)
 
 const clearGuacamoleAuth = () => {
+  localStorage.removeItem('GUAC_AUTH')
   localStorage.removeItem('GUAC_AUTH_TOKEN')
   sessionStorage.removeItem('GUAC_AUTH_TOKEN')
 }
 
 // User Profile & Password Change Modal
 const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
-  const { user, updateUser } = useAuth()
+  const { user, updateUser, endSession } = useAuth()
   const [activeTab, setActiveTab] = useState(initialTab)
 
   // Profile Form State
@@ -107,8 +108,8 @@ const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
       return
     }
 
-    if (newPassword.length < 6) {
-      setPassError('New password must be at least 6 characters long')
+    if (Array.from(newPassword).length < 8) {
+      setPassError('New password must be at least 8 characters long')
       return
     }
 
@@ -134,7 +135,8 @@ const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
 
       const data = await res.json()
       if (!res.ok) {
-        throw new Error(data.detail || 'Unable to change password')
+        const message = Array.isArray(data.detail) ? data.detail.map(error => error.msg).join('; ') : data.detail
+        throw new Error(message || 'Unable to change password')
       }
 
       setPassSuccess('Password changed successfully!')
@@ -143,7 +145,8 @@ const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
       setConfirmPassword('')
 
       setTimeout(() => {
-        setPassSuccess('')
+        endSession()
+        window.location.hash = '#/login'
       }, 2500)
     } catch (err) {
       setPassError(err.message)
@@ -311,7 +314,7 @@ const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
                   type={showNew ? 'text' : 'password'}
                   className="form-input"
                   style={{ width: '100%', paddingRight: '40px' }}
-                  placeholder="New password (min 6 characters)..."
+                  placeholder="Min 8 characters, uppercase, lowercase, number & special character"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                 />
@@ -368,9 +371,14 @@ const Layout = ({ children }) => {
   const [showProfileModal, setShowProfileModal] = useState(false)
   const [modalInitialTab, setModalInitialTab] = useState('profile')
 
-  const handleLogout = () => {
-    logout()
-    navigate('/login')
+  const handleLogout = async () => {
+    try {
+      const result = await logout()
+      if (result?.vm_cleanup_pending) alert('You are logged out. The server is retrying VM disconnection; VM access remains blocked until cleanup completes.')
+      navigate('/login')
+    } catch (err) {
+      alert(err.message || 'Could not confirm server logout. Please try again.')
+    }
   }
 
   const openModalWithTab = (tab) => {
@@ -576,7 +584,7 @@ export default function App() {
       const response = await originalFetch(...args)
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || ''
       // Ignore login endpoint 401s (wrong password should not trigger session expired banner)
-      if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/api/auth/swagger-login')) {
+      if (response.status === 401 && url.startsWith('/api/') && !url.includes('/api/auth/login') && !url.includes('/api/auth/swagger-login')) {
         const token = localStorage.getItem('malsec_token')
         if (token) {
           console.warn('[AUTH] 401 received from', url, '- terminating expired session')
@@ -604,12 +612,31 @@ export default function App() {
     setUser(userData)
   }
 
-  const logout = () => {
+  const endSession = () => {
     clearGuacamoleAuth()
     sessionStorage.removeItem('malsec_session_expired')
     localStorage.removeItem('malsec_user')
     localStorage.removeItem('malsec_token')
     setUser(null)
+  }
+
+  const logout = async () => {
+    const token = localStorage.getItem('malsec_token')
+    if (!token) {
+      endSession()
+      return
+    }
+    const response = await fetch('/api/auth/logout', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000)
+    })
+    if (!response.ok && response.status !== 401) {
+      throw new Error('Server logout failed. Your session has not been cleared; please retry.')
+    }
+    const result = response.ok ? await response.json() : null
+    if (localStorage.getItem('malsec_token') === token) endSession()
+    return result
   }
 
   const updateUser = (updatedData) => {
@@ -622,7 +649,7 @@ export default function App() {
   }
 
   return (
-    <AuthContext.Provider value={{ user, login, logout, updateUser, loading }}>
+    <AuthContext.Provider value={{ user, login, logout, endSession, updateUser, loading }}>
 
       <HashRouter>
         <Routes>

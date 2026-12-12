@@ -9,6 +9,7 @@ from app.schemas import AuditLogOut, UserOut
 from app.security import require_admin, get_password_hash
 from app.config import settings
 from app.request_utils import get_client_ip
+from app.password_policy import validate_password
 
 router = APIRouter(prefix="/admin", tags=["Admin Operations"])
 
@@ -34,6 +35,12 @@ def import_students_csv(
     """
     if not file.filename.endswith('.csv'):
         raise HTTPException(status_code=400, detail="Only .csv files are allowed")
+
+    # Kiểm tra cấu hình trước khi tạo bất kỳ user hoặc lớp nào.
+    try:
+        validate_password(settings.DEFAULT_STUDENT_PASSWORD)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"DEFAULT_STUDENT_PASSWORD: {exc}") from exc
 
     try:
         content = file.file.read().decode('utf-8-sig')

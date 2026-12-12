@@ -30,6 +30,28 @@ class User(Base):
     submissions = relationship('Submission', back_populates='student')
     audit_logs = relationship('AuditLog', back_populates='user')
 
+class UserSession(Base):
+    """One independent LMS login; at most one session per user holds the VM lease."""
+    __tablename__ = 'user_sessions'
+
+    id = Column(String(32), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+    vm_lab_id = Column(Integer, ForeignKey('labs.id', ondelete='SET NULL'), nullable=True)
+    vm_lease_expires_at = Column(DateTime, nullable=True, index=True)
+    vm_generation = Column(String(32), nullable=True)
+    # Guacamole credentials must be recoverable to close upstream tunnels.
+    # Encrypt at rest; LMS JWTs are stored only as SHA-256 hashes.
+    guac_auth = Column(String, nullable=True)
+    guac_token_hash = Column(String(64), unique=True, nullable=True, index=True)
+
+    user = relationship('User')
+    lab = relationship('Lab')
+
+
 class Class(Base):
     __tablename__ = 'classes'
 

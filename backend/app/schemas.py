@@ -1,7 +1,8 @@
-from pydantic import BaseModel, Field, computed_field, model_validator, model_serializer
+from pydantic import BaseModel, Field, computed_field, model_validator, model_serializer, field_validator
 from typing import List, Dict, Any, Optional, Literal
 from datetime import datetime
 from app.config import settings
+from app.password_policy import validate_password
 
 # --- TOKEN & LOGIN SCHEMAS ---
 class Token(BaseModel):
@@ -22,7 +23,12 @@ class LoginSchema(BaseModel):
 
 class PasswordChange(BaseModel):
     current_password: str
-    new_password: str = Field(..., min_length=6)
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, password: str) -> str:
+        return validate_password(password)
 
 class ProfileUpdate(BaseModel):
     full_name: Optional[str] = None
@@ -41,12 +47,25 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     password: str
 
+    @field_validator("password")
+    @classmethod
+    def validate_new_password(cls, password: str) -> str:
+        return validate_password(password)
+
 class UserUpdate(BaseModel):
     full_name: Optional[str] = None
     password: Optional[str] = None
     role: Optional[str] = None
     email: Optional[str] = None
     is_active: Optional[bool] = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_new_password(cls, password: Optional[str]) -> Optional[str]:
+        # None là không yêu cầu đổi mật khẩu; chuỗi rỗng vẫn phải bị từ chối.
+        if password is not None:
+            validate_password(password)
+        return password
 
 class UserOut(UserBase):
     id: int
@@ -194,6 +213,10 @@ class SemesterOut(SemesterBase):
         from_attributes = True
 
 # --- LAB SCHEMAS ---
+class VMLeasePayload(BaseModel):
+    generation: str = Field(min_length=32, max_length=32)
+
+
 class LabVMEditable(BaseModel):
     is_exam_submission_vm: bool = False
     cpu_cores: Optional[int] = None

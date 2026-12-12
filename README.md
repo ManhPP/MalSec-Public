@@ -123,6 +123,29 @@ Access the application in your browser:
 - **LMS Web Application**: `http://localhost:80` (or your configured domain)
 - **API Documentation (Swagger)**: `http://localhost:80/docs`
 
+### VM session authorization
+
+Guacamole desktop traffic goes directly from Nginx to `GUAC_UPSTREAM`.
+Nginx uses `auth_request` to ask the backend whether the current VM lease is valid;
+the backend does not relay desktop traffic. The frontend image build checks for
+`--with-http_auth_request_module`.
+
+The workspace sends a heartbeat every 30 seconds. Access expires 90 seconds after
+the last accepted heartbeat. Leaving the workspace stops renewal; logout revokes
+the LMS session immediately. The backend cleanup invalidates the Guacamole token
+to close existing tunnels, because `auth_request` only checks a new request or
+WebSocket handshake. If upstream cleanup fails, it retries and does not grant a
+replacement lease until the old session has been invalidated.
+
+`/guacamole/api/tokens` only confirms a token already issued by the backend and
+sets an HttpOnly cookie scoped to `/guacamole/`. The cookie lets Nginx authorize
+HTTP tunnel requests whose credentials are not in the query string. It does not
+extend the 90-second lease. Keep Guacamole's upstream private so it cannot bypass
+Nginx authorization.
+
+Deploy both backend and frontend/Nginx. For Vite VM development, point
+`VITE_API_PROXY_TARGET` at the LMS Nginx address, not directly at the backend.
+
 ### 5. Launch Monitoring (Optional)
 To run the observability stack alongside MalSec:
 ```bash

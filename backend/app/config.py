@@ -150,6 +150,8 @@ class Settings:
 
         # Apache Guacamole encrypted JSON authentication
         self.GUAC_BASE_URL = _required_env("GUAC_BASE_URL")
+        # Backend-only address; public /guacamole/ is a guarded reverse proxy.
+        self.GUAC_UPSTREAM = _required_env("GUAC_UPSTREAM")
         self.GUAC_JSON_SECRET = _required_env("GUAC_JSON_SECRET")
         self.GUAC_SESSION_TTL_SECONDS = _required_int(
             "GUAC_SESSION_TTL_SECONDS", minimum=1

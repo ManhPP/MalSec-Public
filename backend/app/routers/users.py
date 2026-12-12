@@ -6,6 +6,7 @@ from app.models import User, Class, AuditLog
 from app.schemas import UserOut, UserCreate, UserUpdate
 from app.security import require_admin, require_lecturer, get_current_user, get_password_hash
 from app.request_utils import get_client_ip
+from app.services.session_service import lock_user, revoke_sessions, cleanup_user
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -91,7 +92,8 @@ def update_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-        
+    lock_user(db, user.id)
+
     if user_data.full_name is not None:
         user.full_name = user_data.full_name
     if current_user.role == "admin" and user_data.role is not None:
@@ -117,11 +119,17 @@ def update_user(
                                 pass
                 except Exception:
                     pass
-    if user_data.password is not None and user_data.password != "":
+    if user_data.password is not None:
         user.password_hash = get_password_hash(user_data.password)
+        revoke_sessions(db, user.id)
         
     db.commit()
     db.refresh(user)
+    if user_data.password or user_data.is_active is False:
+        try:
+            cleanup_user(user.id)
+        except HTTPException:
+            pass
     
     # Audit log
     log = AuditLog(
@@ -149,7 +157,13 @@ def delete_user(
         
     if user.id == current_user.id:
         raise HTTPException(status_code=400, detail="You cannot delete your own account")
-        
+
+    # Retain revocation credentials until all upstream VM connections are closed.
+    lock_user(db, user.id)
+    revoke_sessions(db, user.id)
+    db.commit()
+    cleanup_user(user.id)
+
     db.delete(user)
     db.commit()
     

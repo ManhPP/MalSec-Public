@@ -295,7 +295,10 @@ export default function AdminDashboard() {
       })
 
       const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Failed to execute user operation')
+      if (!res.ok) {
+        const message = Array.isArray(data.detail) ? data.detail.map(error => error.msg).join('; ') : data.detail
+        throw new Error(message || 'Failed to execute user operation')
+      }
 
       setSuccess(editingUser ? 'Account updated successfully!' : 'New account created successfully!')
       setShowUserModal(false)

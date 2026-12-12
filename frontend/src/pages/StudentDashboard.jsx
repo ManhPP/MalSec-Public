@@ -370,6 +370,13 @@ export default function StudentDashboard() {
     ? `Machine ${selectedLab.vms.findIndex(vm => vm.id === examSubmissionVm.id) + 1}` : 'Not configured'
   const [vmLoading, setVmLoading] = useState(false)
   const [vmError, setVmError] = useState('')
+  const vmLeaseRef = useRef(null)
+  const vmHeartbeatTimerRef = useRef(null)
+  const vmLeaseExpiryTimerRef = useRef(null)
+  const vmLeaseRevisionRef = useRef(0)
+  const vmWorkspaceLabIdRef = useRef(null)
+  vmWorkspaceLabIdRef.current = viewState === 'doing_lab' && selectedLab?.enable_vm !== false ? selectedLab?.id : null
+  const vmRequestRef = useRef(0)
   const [screenshotLoading, setScreenshotLoading] = useState(false)
   const [screenshotNotice, setScreenshotNotice] = useState('')
   const [examSubmitting, setExamSubmitting] = useState(false)
@@ -412,15 +419,112 @@ export default function StudentDashboard() {
     }
   }
 
+  // Rời workspace chỉ dừng heartbeat, quyền VM tự hết hạn sau 90 giây.
+  const stopVmHeartbeat = () => {
+    vmLeaseRevisionRef.current += 1
+    clearInterval(vmHeartbeatTimerRef.current)
+    clearTimeout(vmLeaseExpiryTimerRef.current)
+    vmLeaseRef.current = null
+  }
+
+  const handleVmLeaseExpired = (message) => {
+    stopVmHeartbeat()
+    setVmSessions([])
+    setVmError(message)
+    setVmLoading(false)
+  }
+
+  const updateVmLeaseExpiry = (lease, expiresAt) => {
+    clearTimeout(vmLeaseExpiryTimerRef.current)
+    vmLeaseExpiryTimerRef.current = setTimeout(() => {
+      if (vmLeaseRef.current === lease) {
+        handleVmLeaseExpired('VM access expired after 90 seconds without a heartbeat. Reload the VM session to reconnect.')
+      }
+    }, Math.max(0, Date.parse(expiresAt) - Date.now()))
+  }
+
+  useEffect(() => {
+    if (vmLeaseRef.current && vmLeaseRef.current.labId !== vmWorkspaceLabIdRef.current) {
+      stopVmHeartbeat()
+    }
+  }, [viewState, selectedLab?.id, selectedLab?.enable_vm])
+
+  useEffect(() => () => stopVmHeartbeat(), [])
+
+  const acquireVmLease = async (labId) => {
+    stopVmHeartbeat()
+    const revision = vmLeaseRevisionRef.current
+    const token = localStorage.getItem('malsec_token')
+    const res = await fetch(`/api/labs/${labId}/vm-lease`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` }
+    })
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.detail || 'Could not acquire VM access')
+    if (vmWorkspaceLabIdRef.current !== labId || vmLeaseRevisionRef.current !== revision) {
+      throw new Error('The lab workspace has been closed or replaced')
+    }
+
+    const lease = { labId, token, generation: data.generation, heartbeatPending: false }
+    vmLeaseRef.current = lease
+    updateVmLeaseExpiry(lease, data.expires_at)
+    vmHeartbeatTimerRef.current = setInterval(async () => {
+      if (vmLeaseRef.current !== lease || lease.heartbeatPending) return
+      lease.heartbeatPending = true
+      try {
+        const heartbeatRes = await fetch(`/api/labs/${labId}/vm-heartbeat`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ generation: lease.generation }),
+          signal: AbortSignal.timeout(10000)
+        })
+        if (vmLeaseRef.current !== lease) return
+        const heartbeatData = await heartbeatRes.json()
+        if (heartbeatRes.ok) {
+          updateVmLeaseExpiry(lease, heartbeatData.expires_at)
+        } else if ([401, 403, 409].includes(heartbeatRes.status)) {
+          handleVmLeaseExpired(heartbeatData.detail || 'VM access was revoked')
+        }
+      } catch (err) {
+        // Lỗi mạng tạm thời: giữ hạn hiện tại, không tự gia hạn ở phía client.
+      } finally {
+        lease.heartbeatPending = false
+      }
+    }, 30000)
+    return lease
+  }
+
+  const getVmLeaseHeaders = () => ({ 'X-VM-Lease': vmLeaseRef.current?.generation || '' })
+  const isCurrentVmLease = (lease) => vmLeaseRef.current === lease && vmWorkspaceLabIdRef.current === lease.labId
+
+  const releaseVmLease = async (lease) => {
+    if (!isCurrentVmLease(lease)) return
+    stopVmHeartbeat()
+    try {
+      await fetch(`/api/labs/${lease.labId}/vm-lease/release`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${lease.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ generation: lease.generation }),
+        signal: AbortSignal.timeout(10000)
+      })
+    } catch (err) {
+      // Nếu giải phóng thất bại, server vẫn thu hồi khi hết 90 giây.
+    }
+  }
+
   const fetchVmSession = async (labId) => {
+    const requestId = ++vmRequestRef.current
     setVmLoading(true)
     setVmError('')
     setVmSessions([])
     const token = localStorage.getItem('malsec_token')
+    let lease
     try {
+      lease = await acquireVmLease(labId)
+      if (requestId !== vmRequestRef.current) return
       const res = await fetch(`/api/labs/${labId}/vm-session`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { 'Authorization': `Bearer ${token}`, 'X-VM-Lease': lease.generation }
       })
       
       const contentType = res.headers.get('content-type') || ''
@@ -436,12 +540,16 @@ export default function StudentDashboard() {
 
       if (!res.ok) throw new Error(data.detail || 'Unable to create VM session')
       if (!Array.isArray(data.vms) || !data.vms.length) throw new Error('No VM sessions returned')
+      if (requestId !== vmRequestRef.current || !isCurrentVmLease(lease)) return
       setVmSessions(data.vms)
       setActiveLabVmId(current => data.vms.some(vm => vm.lab_vm_id === current) ? current : data.vms[0].lab_vm_id)
     } catch (err) {
-      setVmError(err.message)
+      if (requestId === vmRequestRef.current) {
+        if (lease) await releaseVmLease(lease)
+        setVmError(err.message)
+      }
     } finally {
-      setVmLoading(false)
+      if (requestId === vmRequestRef.current) setVmLoading(false)
     }
   }
 
@@ -453,7 +561,7 @@ export default function StudentDashboard() {
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/vm-rollback?lab_vm_id=${activeLabVmId}`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { 'Authorization': `Bearer ${token}`, ...getVmLeaseHeaders() }
       })
       
       const contentType = res.headers.get('content-type') || ''
@@ -484,7 +592,7 @@ export default function StudentDashboard() {
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/vm-screenshot?lab_vm_id=${activeLabVmId}`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { 'Authorization': `Bearer ${token}`, ...getVmLeaseHeaders() }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not capture VM screenshot')
@@ -534,7 +642,7 @@ export default function StudentDashboard() {
     try {
       const res = await fetch(`/api/labs/${lab.id}/vm-exam-submit`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { 'Authorization': `Bearer ${token}`, ...getVmLeaseHeaders() }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not submit exam from VM')
@@ -1052,6 +1160,7 @@ export default function StudentDashboard() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            ...getVmLeaseHeaders(),
             'Authorization': `Bearer ${token}`
           }
         })
