@@ -22,6 +22,7 @@ class LoginRateLimiter:
         self.max_user_ip_attempts = max_user_ip_attempts
         self.max_global_ip_attempts = max_global_ip_attempts
         self.window_seconds = window_seconds
+        self.max_tracked_keys = 10000
         self._user_ip_failures = defaultdict(list)
         self._global_ip_failures = defaultdict(list)
         self._lock = threading.Lock()
@@ -53,9 +54,17 @@ class LoginRateLimiter:
 
             return False, ""
 
+    def _prune(self, now: float):
+        # Khóa IP/username giả mạo không được làm bộ nhớ tăng mãi.
+        for bucket in (self._global_ip_failures, self._user_ip_failures):
+            for key in [k for k, v in bucket.items() if not self._cleanup(v, now)]:
+                del bucket[key]
+
     def record_failure(self, ip: str, username: str):
         now = time.time()
         with self._lock:
+            if len(self._global_ip_failures) + len(self._user_ip_failures) > self.max_tracked_keys:
+                self._prune(now)
             user_key = username.lower().strip() if username else ""
             pair_key = f"{ip}:{user_key}"
             self._global_ip_failures[ip].append(now)
@@ -73,6 +82,20 @@ class LoginRateLimiter:
 login_limiter = LoginRateLimiter(max_user_ip_attempts=10, max_global_ip_attempts=50, window_seconds=300)
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+def lock_verified_user(db: Session, user: User) -> None:
+    """Khóa user đến hết transaction; mật khẩu vừa kiểm phải vẫn là mật khẩu hiện tại
+    để không xen kẽ với đổi/reset mật khẩu."""
+    still_current = db.query(User.id).filter(
+        User.id == user.id, User.password_hash == user.password_hash
+    ).with_for_update().first()
+    if still_current is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 def set_auth_cookies(response: Response, access_token: str, csrf_token: str) -> None:
@@ -108,8 +131,9 @@ def login(login_data: LoginSchema, request: Request, response: Response, db: Ses
         )
 
     # 2. Find user in database
-    # Giữ khóa đến khi lưu session để không xen kẽ với reset mật khẩu.
-    user = db.query(User).filter(User.username.ilike(cleaned_username)).with_for_update().first()
+    # Chưa khóa hàng user ở đây: bcrypt chậm, giữ khóa trong lúc băm làm mọi lần đăng nhập
+    # (kể cả của chủ tài khoản) xếp hàng sau tải sai mật khẩu (TC-094). Khóa sau, ngay trước khi tạo session.
+    user = db.query(User).filter(User.username.ilike(cleaned_username)).first()
     if not user:
         login_limiter.record_failure(client_ip, cleaned_username)
         logger.warning(
@@ -159,6 +183,7 @@ def login(login_data: LoginSchema, request: Request, response: Response, db: Ses
             )
     
     # Tạo JWT và lưu phiên đăng nhập trong cùng transaction đang khóa user.
+    lock_verified_user(db, user)
     session_id = secrets.token_hex(16)
     csrf_token = secrets.token_urlsafe(32)
     expires_at = (datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)).replace(microsecond=0)
@@ -211,8 +236,8 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
             headers={"Retry-After": "300"}
         )
 
-    # Giữ khóa đến khi lưu session, giống JSON Login.
-    user = db.query(User).filter(User.username.ilike(cleaned_username)).with_for_update().first()
+    # Khóa sau bước kiểm mật khẩu, giống JSON Login.
+    user = db.query(User).filter(User.username.ilike(cleaned_username)).first()
     if not user:
         login_limiter.record_failure(client_ip, cleaned_username)
         logger.warning(f"[AUTH_FAILED] [SWAGGER] USER_NOT_FOUND: Username='{cleaned_username}'")
@@ -250,6 +275,7 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
                 detail="Lớp học của bạn đang tạm thời bị chặn truy cập để phục vụ thi/bảo trì hệ thống."
             )
 
+    lock_verified_user(db, user)
     session_id = secrets.token_hex(16)
     expires_at = (datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)).replace(microsecond=0)
     access_token = create_access_token(

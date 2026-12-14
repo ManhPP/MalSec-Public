@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 import hashlib
 import hmac
+import threading
 from jose import jwt, JWTError
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status, Request
@@ -36,12 +37,27 @@ def request_token(request: Request, bearer: Optional[str] = None) -> tuple[Optio
         return bearer, False
     return request.cookies.get(AUTH_COOKIE), True
 
+# bcrypt tốn CPU: giới hạn số phép kiểm mật khẩu chạy cùng lúc để tải đăng nhập
+# (kể cả khi kẻ tấn công né giới hạn theo IP) không chiếm hết CPU/threadpool (TC-094).
+PASSWORD_CHECK_SLOTS = 4
+PASSWORD_CHECK_WAIT_SECONDS = 3
+_password_check_slots = threading.BoundedSemaphore(PASSWORD_CHECK_SLOTS)
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Kiểm tra mật khẩu khớp với mã băm"""
+    """Kiểm tra mật khẩu khớp với mã băm; trả 503 khi hệ thống xác thực đang quá tải."""
+    if not _password_check_slots.acquire(timeout=PASSWORD_CHECK_WAIT_SECONDS):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is busy. Please try again in a few seconds.",
+            headers={"Retry-After": "5"},
+        )
     try:
         return pwd_context.verify(plain_password, hashed_password)
     except Exception:
         return False
+    finally:
+        _password_check_slots.release()
 
 def get_password_hash(password: str) -> str:
     """Băm mật khẩu sử dụng bcrypt"""
