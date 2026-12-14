@@ -6,7 +6,6 @@ import hashlib
 from io import BytesIO
 from fastapi import UploadFile, HTTPException
 from PIL import Image
-from app.logging_config import logger
 from app.config import settings
 from app.logging_config import logger
 
