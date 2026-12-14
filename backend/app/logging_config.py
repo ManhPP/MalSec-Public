@@ -23,6 +23,19 @@ class CredentialURLFilter(logging.Filter):
         record.msg, record.args = message, ()
         return True
 
+# CR/LF và ký tự điều khiển từ input (username, path đã decode %0a, tên file...) bị escape
+# để mỗi record luôn là đúng một dòng, không giả được event mới trong stdout/Loki (TC-096).
+_UNSAFE_LOG_CHARS = re.compile(r'[\x00-\x1f\x7f\x85\u2028\u2029]')
+
+
+class SingleLineFilter(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        record.msg = _UNSAFE_LOG_CHARS.sub(lambda m: repr(m.group())[1:-1], message)
+        record.args = ()
+        return True
+
+
 def setup_logging():
     """Configure structured logging for MalSec."""
     # Root logger formatting
@@ -37,6 +50,7 @@ def setup_logging():
     # Configure malsec logger
     logger.setLevel(logging.INFO)
     logger.addFilter(CredentialURLFilter())
+    logger.addFilter(SingleLineFilter())
     if not logger.handlers:
         logger.addHandler(handler)
         
@@ -46,6 +60,7 @@ def setup_logging():
     logging.getLogger("asyncio").setLevel(logging.WARNING)
     for name in ('uvicorn.access', 'uvicorn.error'):
         logging.getLogger(name).addFilter(CredentialURLFilter())
+        logging.getLogger(name).addFilter(SingleLineFilter())
     
     logger.info("[SYSTEM] MalSec Logging System initialized successfully.")
 
