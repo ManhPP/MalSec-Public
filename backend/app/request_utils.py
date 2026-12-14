@@ -14,7 +14,7 @@ def get_client_ip(request: Request) -> str:
 
 
 def extract_user_from_request(request: Request) -> str:
-    """Safely extract username and role from the Bearer header or session cookie for logging purposes."""
+    """Actor cho log: username/role từ JWT đã xác minh chữ ký và hạn dùng; token giả hoặc hết hạn ghi InvalidToken."""
     auth_header = request.headers.get("authorization") or ""
     if auth_header.startswith("Bearer "):
         token = auth_header[7:].strip()
@@ -28,8 +28,7 @@ def extract_user_from_request(request: Request) -> str:
             token,
             settings.JWT_SECRET,
             algorithms=[settings.JWT_ALGORITHM],
-            options={"verify_exp": False, "verify_signature": False},
-        )
+        )  # TC-098: chỉ ghi actor khi chữ ký và hạn dùng hợp lệ; token giả/hết hạn -> InvalidToken
         username = payload.get("sub")
         role = payload.get("role")
         if username and role:
