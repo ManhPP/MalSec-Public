@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6  # TC-089: ghim digest
     container_name: malsec-db
     restart: always
     environment:
@@ -139,14 +139,14 @@ services:
       - malsec-network
 
   guacd:
-    image: guacamole/guacd:1.5.5
+    image: guacamole/guacd:1.5.5@sha256:38232cae271361ef53db46faf5c49fe64049a1320a05b82c597425b69d6ce77e  # TC-089: ghim digest
     container_name: malsec-guacd
     restart: always
     networks:
       - malsec-network
 
   guacamole:
-    image: guacamole/guacamole:1.5.5
+    image: guacamole/guacamole:1.5.5@sha256:0f62f6d17ab379e46aa66874b2ff564dab856a6ef5e754a69cbb34c32d3e588a  # TC-089: ghim digest
     container_name: malsec-guacamole
     restart: always
     environment:

@@ -1,6 +1,6 @@
 services:
   dozzle:
-    image: amir20/dozzle:latest
+    image: amir20/dozzle:latest@sha256:eb26b30adc2284e7b1a0ba2aeda78b1665c5271942c4b00c9d68e5a313ea4ac9  # TC-089: ghim digest
     container_name: malsec-dozzle
     restart: unless-stopped
     ports:
@@ -19,7 +19,7 @@ services:
       - monitoring-network
 
   loki:
-    image: grafana/loki:3.1.0
+    image: grafana/loki:3.1.0@sha256:d947e68a84d9e44915dfa08c3bec27e2124efd5ba6c83443eb53578101ec69e3  # TC-089: ghim digest
     container_name: malsec-loki
     restart: unless-stopped
     ports:
@@ -36,7 +36,7 @@ services:
       - monitoring-network
 
   promtail:
-    image: grafana/promtail:3.1.0
+    image: grafana/promtail:3.1.0@sha256:b3db8e7b1cba0e8c45ce2ae72ebddfd88ebdcae86383f1680edf0074e9010ff6  # TC-089: ghim digest
     container_name: malsec-promtail
     restart: unless-stopped
     command: -config.file=/etc/promtail/promtail-config.yaml
@@ -54,7 +54,7 @@ services:
       - monitoring-network
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:latest
+    image: gcr.io/cadvisor/cadvisor:latest@sha256:3de2bd5203120b866d74a9b283b2ffb8ec382fbf9dc321814700c6ea6f44ec57  # TC-089: ghim digest
     container_name: malsec-cadvisor
     restart: unless-stopped
     privileged: true
@@ -74,7 +74,7 @@ services:
       - monitoring-network
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:latest@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c  # TC-089: ghim digest
     container_name: malsec-prometheus
     restart: unless-stopped
     command:
@@ -95,7 +95,7 @@ services:
       - monitoring-network
 
   pve-exporter:
-    image: prompve/prometheus-pve-exporter:latest
+    image: prompve/prometheus-pve-exporter:latest@sha256:e49466559449074596e762dd09c9a76c9be9b6a1ffacf7bc8ceb827169cb180e  # TC-089: ghim digest
     container_name: malsec-pve-exporter
     restart: unless-stopped
     environment:
@@ -108,7 +108,7 @@ services:
       - monitoring-network
 
   grafana:
-    image: grafana/grafana:11.5.2
+    image: grafana/grafana:11.5.2@sha256:8b37a2f028f164ce7b9889e1765b9d6ee23fec80f871d156fbf436d6198d32b7  # TC-089: ghim digest
     container_name: malsec-grafana
     restart: unless-stopped
     ports:

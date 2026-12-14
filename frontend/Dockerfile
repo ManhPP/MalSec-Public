@@ -1,5 +1,5 @@
 # Stage 1: Build React SPA
-FROM node:20-alpine AS build
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS build
 
 WORKDIR /app
 
@@ -13,14 +13,15 @@ ENV VITE_DEV_PORT=${VITE_DEV_PORT}
 ENV VITE_API_PROXY_TARGET=${VITE_API_PROXY_TARGET}
 ENV VITE_API_PROXY_SECURE=${VITE_API_PROXY_SECURE}
 
-COPY package.json ./
-RUN npm install
+# TC-089: cài đúng phiên bản + integrity trong package-lock.json, chỉ từ registry chính thức, không chạy lifecycle script
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --registry=https://registry.npmjs.org/
 
 COPY . .
 RUN npm run build
 
 # Stage 2: Serve with Nginx
-FROM nginx:alpine
+FROM nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
 
 # Fail the build if a replacement image lacks the VM authorization module.
 RUN nginx -V 2>&1 | grep -q -- --with-http_auth_request_module
