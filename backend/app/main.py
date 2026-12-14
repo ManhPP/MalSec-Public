@@ -199,7 +199,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     user_str = extract_user_from_request(request)
     headers = getattr(exc, "headers", None)
     logger.warning(
-        f"[API_ERROR] {exc.status_code} | {request.method} {request.url.path} | User: {user_str} | IP: {client_ip} | Reason: {exc.detail}"
+        f"[API_ERROR] {exc.status_code} | {request.method} {request.url.path} | User: {user_str} | IP: {client_ip} | Reason: {exc.detail} | ReqID: {current_request_id()}"
     )
     if exc.status_code in (401, 403, 429):
         login_username = getattr(request.state, "login_username", None)
@@ -241,7 +241,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     client_ip = get_client_ip(request)
     user_str = extract_user_from_request(request)
     logger.error(
-        f"[UNHANDLED] {request.method} {request.url.path} | User: {user_str} | IP: {client_ip} | {type(exc).__name__}: {exc}",
+        f"[UNHANDLED] {request.method} {request.url.path} | User: {user_str} | IP: {client_ip} | ReqID: {current_request_id()} | {type(exc).__name__}: {exc}",
         exc_info=True
     )
     claims = verified_claims(request)
