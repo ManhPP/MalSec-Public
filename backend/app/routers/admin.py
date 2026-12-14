@@ -8,6 +8,7 @@ from app.models import User, Class, AuditLog, user_class_association, VmToolFile
 from app.schemas import AuditLogOut, UserOut
 from app.security import require_admin, get_password_hash
 from app.config import settings
+from app.logging_config import logger
 from app.request_utils import get_client_ip
 from app.password_policy import validate_password
 
@@ -126,10 +127,13 @@ def import_students_csv(
             "message": f"Data import successful! Created {imported_count} new students, skipped {skipped_count} existing records, created {created_classes_count} classes.",
             "details": details
         }
+    except HTTPException:
+        raise
     except Exception as e:
+        logger.warning(f"[CSV_IMPORT_FAILED] {type(e).__name__}: {e}")
         raise HTTPException(
             status_code=400,
-            detail=f"CSV file structure or data error: {str(e)}"
+            detail="Cấu trúc hoặc dữ liệu file CSV không hợp lệ. Kiểm tra lại các cột và dữ liệu."
         )
 
 @router.post("/vms/clean-orphaned")

@@ -6,6 +6,7 @@ import hashlib
 from io import BytesIO
 from fastapi import UploadFile, HTTPException
 from PIL import Image
+from app.logging_config import logger
 from app.config import settings
 from app.logging_config import logger
 
@@ -48,9 +49,10 @@ class FileService:
             upload_file.file.seek(0) # Trỏ lại đầu file
             return output.getvalue()
         except Exception as e:
+            logger.warning(f"[FILE_REJECTED] Screenshot sanitize failed: {type(e).__name__}: {e}")
             raise HTTPException(
                 status_code=400,
-                detail=f"Lỗi khi xử lý làm sạch ảnh chụp màn hình: {str(e)}"
+                detail="Ảnh chụp màn hình không hợp lệ hoặc không đọc được."
             )
 
     @staticmethod
@@ -111,9 +113,10 @@ class FileService:
         except Exception as e:
             if isinstance(e, HTTPException):
                 raise e
+            logger.warning(f"[FILE_REJECTED] Report zip scan failed: {type(e).__name__}: {e}")
             raise HTTPException(
                 status_code=400,
-                detail=f"Lỗi khi xử lý giải nén quét file zip báo cáo: {str(e)}"
+                detail="File zip báo cáo không hợp lệ hoặc không giải nén được."
             )
             
         return scan_results

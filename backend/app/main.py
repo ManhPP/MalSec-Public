@@ -10,7 +10,7 @@ from app.models import User
 from app.security import get_password_hash
 from app.routers import auth, users, classes, labs, submissions, admin, configuration, semesters, messages, community, guacamole
 from app.logging_config import setup_logging, logger
-from app.request_utils import get_client_ip, extract_user_from_request, request_ctx, verified_claims
+from app.request_utils import get_client_ip, extract_user_from_request, request_ctx, verified_claims, current_request_id
 from app.audit import record_audit
 from starlette.concurrency import run_in_threadpool
 import threading
@@ -123,6 +123,18 @@ app.add_middleware(
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # Request định kỳ của trình duyệt, không phải thao tác của người dùng: không ghi audit.
 AUDIT_SKIP_PATHS = re.compile(r"/vm-heartbeat$")
+# TC-083 / CM-051: lỗi 5xx không trả chi tiết nội bộ (Proxmox, SSH, DB) cho client; chi tiết chỉ nằm trong log theo ReqID
+GENERIC_5XX = {
+    500: "Lỗi máy chủ nội bộ. Vui lòng thử lại sau.",
+    502: "Dịch vụ máy ảo/hạ tầng đang gặp lỗi. Vui lòng thử lại hoặc báo giảng viên.",
+}
+
+
+def error_content(status_code: int, detail):
+    """503 trong code là câu cố định nên giữ; mọi 5xx khác thay bằng thông báo chung kèm request_id để tra log."""
+    if status_code >= 500 and status_code != 503:
+        return {"detail": GENERIC_5XX.get(status_code, GENERIC_5XX[500]), "request_id": current_request_id()}
+    return {"detail": detail}
 
 
 @app.middleware("http")
@@ -203,7 +215,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         await run_in_threadpool(record_audit, action, target, client_ip, result, username)
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail},
+        content=error_content(exc.status_code, exc.detail),
         headers=headers
     )
 
@@ -237,9 +249,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
         record_audit, "server_error", f"{request.method} {request.url.path} | {type(exc).__name__}", client_ip,
         "failure", claims.get("sub") if claims else None,
     )
+    rid = current_request_id()
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {str(exc)}"}
+        content=error_content(500, None),
+        headers={"X-Request-ID": rid} if rid else None,
     )
 
 
