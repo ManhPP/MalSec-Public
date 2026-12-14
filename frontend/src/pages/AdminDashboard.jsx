@@ -2544,7 +2544,7 @@ export default function AdminDashboard() {
                       {formatLocalTime(log.timestamp)}
                     </td>
                     <td style={{ fontWeight: '500' }}>
-                      {log.user ? `${log.user.full_name} (@${log.user.username})` : 'System'}
+                      {log.user ? `${log.user.full_name} (@${log.user.username})` : log.actor_username ? `@${log.actor_username} (tài khoản đã xóa)` : 'System'}
                     </td>
                     <td>
                       <span className="badge badge-submitted" style={{ textTransform: 'uppercase' }}>

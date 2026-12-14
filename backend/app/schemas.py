@@ -396,6 +396,7 @@ class AuditLogOut(BaseModel):
     timestamp: datetime
     result: Optional[str] = None
     correlation_id: Optional[str] = None
+    actor_username: Optional[str] = None
 
     class Config:
         from_attributes = True

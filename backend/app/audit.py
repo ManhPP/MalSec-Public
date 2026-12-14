@@ -1,6 +1,6 @@
 """Audit cho các đường route không tự ghi (TC-099 / CM-064): bị từ chối, lỗi, và thao tác ghi chưa có AuditLog riêng."""
 from typing import Optional
-from sqlalchemy import event, func
+from sqlalchemy import event, func, select
 from app.database import SessionLocal
 from app.models import AuditLog, User
 from app.request_utils import request_ctx
@@ -9,6 +9,8 @@ from app.logging_config import logger
 
 @event.listens_for(AuditLog, "before_insert")
 def _mark_request_audited(mapper, connection, target):
+    if target.user_id is not None and not target.actor_username:
+        target.actor_username = connection.execute(select(User.username).where(User.id == target.user_id)).scalar()
     ctx = request_ctx.get()
     if ctx is not None:
         ctx["audited"] = True

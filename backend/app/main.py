@@ -52,6 +52,10 @@ for i in range(5):
             conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS result VARCHAR DEFAULT 'success';"))
             conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS correlation_id VARCHAR;"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_logs_correlation_id ON audit_logs (correlation_id);"))
+            conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS actor_username VARCHAR;"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_username ON audit_logs (actor_username);"))
+            # Điền bù cho dòng cũ còn user_id; dòng đã bị SET NULL trước bản này thì không khôi phục được
+            conn.execute(text("UPDATE audit_logs a SET actor_username = u.username FROM users u WHERE a.user_id = u.id AND a.actor_username IS NULL;"))
             conn.execute(text("UPDATE classes SET semester = 'unknown' WHERE semester IS NULL;"))
             # Auto-seed semesters table from classes table if empty
             conn.execute(text("""
