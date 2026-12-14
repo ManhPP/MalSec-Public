@@ -4,23 +4,12 @@ from app.config import settings
 
 
 def get_client_ip(request: Request) -> str:
-    """Return the real client IP, prioritizing Cloudflare Tunnel, then reverse proxy headers."""
-    # 1. Cloudflare Connecting IP (direct visitor IP behind Cloudflare Tunnel)
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()
-
-    # 2. X-Real-IP
+    """IP client cho audit và rate limit (TC-097).
+    Chỉ tin X-Real-IP do nginx ghi đè bằng địa chỉ nó thấy (sau Cloudflare thì nginx realip
+    đã đổi thành IP thật); CF-Connecting-IP / X-Forwarded-For do client tự gửi bị bỏ qua."""
     real_ip = request.headers.get("x-real-ip")
     if real_ip:
         return real_ip.strip()
-
-    # 3. X-Forwarded-For (first entry is original client)
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",", 1)[0].strip()
-
-    # 4. Direct ASGI client host
     return request.client.host if request.client else "unknown"
 
 
