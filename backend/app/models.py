@@ -4,6 +4,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from datetime import datetime
 from app.config import settings
 from app.database import Base
+from app.request_utils import current_request_id
 
 # Bảng trung gian n-n giữa Người dùng và Lớp học
 user_class_association = Table(
@@ -250,6 +251,8 @@ class AuditLog(Base):
     target = Column(String, nullable=True)  # Chi tiết đối tượng bị tác động
     ip_address = Column(String, nullable=True)
     timestamp = Column(DateTime, default=datetime.now)
+    result = Column(String, nullable=True, default="success")  # success | failure | denied (TC-099)
+    correlation_id = Column(String, nullable=True, index=True, default=current_request_id)  # = X-Request-ID
 
     # Relationships
     user = relationship('User', back_populates='audit_logs')

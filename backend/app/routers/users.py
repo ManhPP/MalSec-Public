@@ -93,6 +93,7 @@ def update_user(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     lock_user(db, user.id)
+    old_role, old_active = user.role, user.is_active
 
     if user_data.full_name is not None:
         user.full_name = user_data.full_name
@@ -131,14 +132,19 @@ def update_user(
         except HTTPException:
             pass
     
-    # Audit log
-    log = AuditLog(
-        user_id=current_user.id,
-        action="update_user",
-        target=f"Updated user: {user.username} (Active: {user.is_active})",
-        ip_address=get_client_ip(request)
-    )
-    db.add(log)
+    # Audit log: mỗi loại thay đổi một action riêng để phân biệt reset/role/khóa (TC-099)
+    changes = []
+    if user_data.password is not None:
+        changes.append(("reset_password", "password reset"))
+    if user.role != old_role:
+        changes.append(("change_role", f"role {old_role} -> {user.role}"))
+    if user.is_active != old_active:
+        changes.append(("unlock_user" if user.is_active else "lock_user", f"is_active {old_active} -> {user.is_active}"))
+    if user_data.full_name is not None or user_data.email is not None or not changes:
+        changes.append(("update_user", "profile fields"))
+    ip = get_client_ip(request)
+    for action, detail in changes:
+        db.add(AuditLog(user_id=current_user.id, action=action, target=f"{detail}: {user.username}", ip_address=ip))
     db.commit()
     
     return user

@@ -117,6 +117,7 @@ def login(login_data: LoginSchema, request: Request, response: Response, db: Ses
     """Đăng nhập: JWT trả qua Set-Cookie HttpOnly; Secure; SameSite=Strict, không nằm trong JSON."""
     cleaned_username = login_data.username.strip() if login_data.username else ""
     client_ip = get_client_ip(request)
+    request.state.login_username = cleaned_username  # để handler 401/403/429 ghi audit login_failed (TC-099)
 
     # 1. Rate Limiting Check
     is_limited, limit_reason = login_limiter.check_rate_limit(client_ip, cleaned_username)
@@ -224,6 +225,7 @@ def login(login_data: LoginSchema, request: Request, response: Response, db: Ses
 def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     cleaned_username = form_data.username.strip() if form_data.username else ""
     client_ip = get_client_ip(request)
+    request.state.login_username = cleaned_username
 
     is_limited, limit_reason = login_limiter.check_rate_limit(client_ip, cleaned_username)
     if is_limited:
@@ -286,6 +288,12 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
         user_id=user.id,
         token_hash=token_hash(access_token),
         expires_at=expires_at
+    ))
+    db.add(AuditLog(
+        user_id=user.id,
+        action="login",
+        target=f"User {user.username} logged in successfully (swagger-login)",
+        ip_address=client_ip
     ))
     db.commit()
     login_limiter.reset_on_success(client_ip, cleaned_username)

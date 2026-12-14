@@ -394,6 +394,8 @@ class AuditLogOut(BaseModel):
     target: Optional[str] = None
     ip_address: Optional[str] = None
     timestamp: datetime
+    result: Optional[str] = None
+    correlation_id: Optional[str] = None
 
     class Config:
         from_attributes = True
