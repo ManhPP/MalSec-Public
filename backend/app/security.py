@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from typing import Optional
 import hashlib
+import hmac
 from jose import jwt, JWTError
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status, Request
@@ -14,8 +15,26 @@ from app.schemas import TokenData
 # Cấu hình mã hóa mật khẩu sử dụng bcrypt
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-# Cấu hình OAuth2
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login")
+# Cấu hình OAuth2 (Swagger/script vẫn dùng header Bearer; trình duyệt dùng cookie HttpOnly)
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/swagger-login", auto_error=False)
+
+# JWT của trình duyệt nằm trong cookie HttpOnly để mã JS bên thứ ba không đọc được (TC-091).
+AUTH_COOKIE = "malsec_session"
+# Double-submit CSRF: cookie đọc được + header, giá trị được ký trong claim "csrf" của JWT.
+CSRF_COOKIE = "malsec_csrf"
+CSRF_HEADER = "X-CSRF-Token"
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def request_token(request: Request, bearer: Optional[str] = None) -> tuple[Optional[str], bool]:
+    """Trả về (token, lấy_từ_cookie). Header Authorization được ưu tiên cho Swagger/script."""
+    if bearer is None:
+        authorization = request.headers.get("Authorization") or ""
+        if authorization.startswith("Bearer "):
+            bearer = authorization.partition(" ")[2].strip()
+    if bearer:
+        return bearer, False
+    return request.cookies.get(AUTH_COOKIE), True
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Kiểm tra mật khẩu khớp với mã băm"""
@@ -37,7 +56,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 
-def _authenticate_token(token: str, db: Session) -> UserSession:
+def _authenticate_token(token: str, db: Session, request: Optional[Request] = None, from_cookie: bool = False) -> UserSession:
     """Apply the same JWT profile and account checks to every authentication path."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -61,6 +80,16 @@ def _authenticate_token(token: str, db: Session) -> UserSession:
         token_data = TokenData(username=username, role=role)
     except (JWTError, TypeError, ValueError, OverflowError):
         raise credentials_exception
+
+    # Cookie được trình duyệt tự gửi nên yêu cầu thay đổi trạng thái phải kèm header CSRF khớp JWT.
+    if from_cookie and request is not None and request.method not in SAFE_METHODS:
+        expected = payload.get("csrf")
+        provided = request.headers.get(CSRF_HEADER) or ""
+        if not isinstance(expected, str) or not expected or not hmac.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF token missing or invalid"
+            )
 
     user = db.query(User).filter(User.username == token_data.username).first()
     if user is None:
@@ -89,11 +118,13 @@ def _authenticate_token(token: str, db: Session) -> UserSession:
 
 
 def get_current_session(
-    token: str = Depends(oauth2_scheme),
+    request: Request,
+    bearer: Optional[str] = Depends(oauth2_scheme),
     db: Session = Depends(get_db)
 ) -> UserSession:
-    """Dependency lấy phiên đăng nhập hiện tại sau khi xác thực JWT và tài khoản."""
-    return _authenticate_token(token, db)
+    """Dependency lấy phiên đăng nhập hiện tại sau khi xác thực JWT (header hoặc cookie HttpOnly)."""
+    token, from_cookie = request_token(request, bearer)
+    return _authenticate_token(token, db, request, from_cookie)
 
 
 def get_current_user(current_session: UserSession = Depends(get_current_session)) -> User:
@@ -120,15 +151,10 @@ require_student = RoleChecker(["student"])
 require_any_user = RoleChecker(["admin", "lecturer", "student"])
 
 def get_current_user_flexible(request: Request, db: Session = Depends(get_db)) -> User:
-    """Dependency getting User from JWT (Header or Query Param)"""
-    authorization: str = request.headers.get("Authorization")
-    token = None
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.partition(" ")[2].strip()
-    else:
-        token = request.query_params.get("token")
-
-    return _authenticate_token(token, db).user
+    """Dependency cho link tải/xem file: JWT từ header hoặc cookie HttpOnly.
+    Không còn nhận ?token= vì JWT trong URL lộ qua log, lịch sử và Referer."""
+    token, from_cookie = request_token(request)
+    return _authenticate_token(token, db, request, from_cookie).user
 
 class FlexibleRoleChecker:
     """Flexible RBAC role checker dependency"""

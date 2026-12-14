@@ -2,10 +2,21 @@ server {
     listen ${NGINX_LISTEN_PORT};
     server_name ${NGINX_SERVER_NAME};
 
+    # Chống clickjacking cho mọi đường dẫn (API, Guacamole); chỉ MalSec được nhúng iframe của chính nó.
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    # Không đặt object-src ở đây: PDF xem trong iframe cần trình xem PDF của trình duyệt.
+    add_header Content-Security-Policy "frame-ancestors 'self'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
     location / {
         root /usr/share/nginx/html;
         index index.html index.htm;
         try_files $uri $uri/ /index.html;
+        # add_header trong location thay thế header cấp server nên phải khai báo lại.
+        # SPA chỉ chạy script cùng origin; inline style cần cho React style={} và docx-preview.
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'" always;
     }
 
     location /api {

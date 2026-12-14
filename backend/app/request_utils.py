@@ -25,12 +25,12 @@ def get_client_ip(request: Request) -> str:
 
 
 def extract_user_from_request(request: Request) -> str:
-    """Safely extract username and role from Authorization Bearer token for logging purposes."""
-    auth_header = request.headers.get("authorization")
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return "Anonymous"
-
-    token = auth_header[7:].strip()
+    """Safely extract username and role from the Bearer header or session cookie for logging purposes."""
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+    else:
+        token = request.cookies.get("malsec_session", "").strip()
     if not token:
         return "Anonymous"
 

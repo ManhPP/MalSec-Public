@@ -113,36 +113,30 @@ export default function AdminDashboard() {
   const fetchData = async () => {
     setLoading(true)
     setError('')
-    const token = localStorage.getItem('malsec_token')
     
     try {
       // 1. Fetch Users
       const uRes = await fetch('/api/users/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (uRes.ok) setUsers(await uRes.json())
 
       // 2. Fetch Classes
       const cRes = await fetch('/api/classes/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (cRes.ok) setClasses(await cRes.json())
 
       // 3. Fetch Labs
       const labRes = await fetch('/api/labs/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (labRes.ok) setLabs(await labRes.json())
 
       // 4. Fetch Semesters
       const semRes = await fetch('/api/semesters/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (semRes.ok) setSemesters(await semRes.json())
 
       // 5. Fetch Audit Logs
       const lRes = await fetch('/api/admin/audit-logs', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (lRes.ok) setAuditLogs(await lRes.json())
 
@@ -156,10 +150,8 @@ export default function AdminDashboard() {
   // VM Manager Handlers for Admin
   const fetchLabVms = async (labId) => {
     setVmActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vms`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setStudentVms(await res.json())
@@ -181,13 +173,11 @@ export default function AdminDashboard() {
     if (action === 'purge' && !confirm(`[ADMIN CONTROL] Are you sure you want to completely purge the VM (VM ${vmid}) for student ${studentName}?\nThis VM will be 100% deleted from the Proxmox cluster so the student can re-clone a fresh VM!`)) return
 
     setVmActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vms/${vmid}/control`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ action })
       })
@@ -210,13 +200,11 @@ export default function AdminDashboard() {
     if (!confirm(confirmMsg)) return
 
     setVmActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vms/batch-control`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ action })
       })
@@ -240,13 +228,11 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch('/api/admin/vms/clean-orphaned', {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${token}`
         }
       })
       const data = await res.json()
@@ -270,7 +256,6 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       let url = '/api/users/'
@@ -289,7 +274,6 @@ export default function AdminDashboard() {
         method,
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify(body)
       })
@@ -313,11 +297,9 @@ export default function AdminDashboard() {
   const handleDeleteUser = async (userId) => {
     if (!confirm('Are you sure you want to delete this account?')) return
     setActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/users/${userId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) {
         const data = await res.json()
@@ -372,7 +354,6 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const url = editingClass ? `/api/classes/${editingClass.id}` : '/api/classes/'
@@ -382,7 +363,6 @@ export default function AdminDashboard() {
         method,
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ 
           name: className, 
@@ -410,12 +390,10 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/classes/${classId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
 
       const isJson = res.headers.get('content-type')?.includes('application/json')
@@ -449,14 +427,12 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/classes/${cls.id}/toggle-block`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ is_blocked: willBlock, stop_vms: stopVms })
       })
@@ -485,14 +461,12 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/classes/${cls.id}/isolate-for-exam`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ stop_other_vms: stopOtherVMs })
       })
@@ -521,14 +495,12 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/users/${targetUser.id}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ is_active: !willLock })
       })
@@ -568,7 +540,6 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       let url = '/api/semesters/'
@@ -588,7 +559,6 @@ export default function AdminDashboard() {
         method,
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify(body)
       })
@@ -611,12 +581,10 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/semesters/${semId}/activate`, {
         method: 'PUT',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
 
       const data = await res.json()
@@ -636,12 +604,10 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/semesters/${semId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
 
       const data = await res.json()
@@ -663,7 +629,6 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     const items = studentIdsInput.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
     const student_ids = items.map(x => parseInt(x)).filter(x => !isNaN(x) && String(x) === items.find(i => i === String(x)))
@@ -674,7 +639,6 @@ export default function AdminDashboard() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ student_ids, usernames })
       })
@@ -687,7 +651,6 @@ export default function AdminDashboard() {
       
       // Refresh selected class details
       const detailRes = await fetch(`/api/classes/${selectedClass.id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (detailRes.ok) setSelectedClass(await detailRes.json())
       
@@ -701,16 +664,13 @@ export default function AdminDashboard() {
 
   const handleRemoveStudentFromClass = async (studentId) => {
     if (!confirm('Are you sure you want to remove this student from the class?')) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/classes/${selectedClass.id}/students/${studentId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         // Refresh selected class details
         const detailRes = await fetch(`/api/classes/${selectedClass.id}`, {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         if (detailRes.ok) setSelectedClass(await detailRes.json())
         fetchData()
@@ -726,7 +686,6 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     const items = lecturerIdsInput.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
     const lecturer_ids = items.map(x => parseInt(x)).filter(x => !isNaN(x) && String(x) === items.find(i => i === String(x)))
@@ -737,7 +696,6 @@ export default function AdminDashboard() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ lecturer_ids, usernames })
       })
@@ -750,7 +708,6 @@ export default function AdminDashboard() {
       
       // Refresh selected class details
       const detailRes = await fetch(`/api/classes/${selectedClass.id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (detailRes.ok) setSelectedClass(await detailRes.json())
       
@@ -765,16 +722,13 @@ export default function AdminDashboard() {
 
   const handleRemoveLecturerFromClass = async (lecturerId) => {
     if (!confirm('Are you sure you want to remove this lecturer from the class?')) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/classes/${selectedClass.id}/lecturers/${lecturerId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         // Refresh selected class details
         const detailRes = await fetch(`/api/classes/${selectedClass.id}`, {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         if (detailRes.ok) setSelectedClass(await detailRes.json())
         fetchData()
@@ -791,7 +745,6 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setImportResult(null)
-    const token = localStorage.getItem('malsec_token')
 
     const formData = new FormData()
     formData.append('file', importFile)
@@ -799,7 +752,6 @@ export default function AdminDashboard() {
     try {
       const res = await fetch('/api/admin/users/import', {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` },
         body: formData
       })
 
@@ -823,10 +775,8 @@ export default function AdminDashboard() {
   const [toolFileToUpload, setToolFileToUpload] = useState(null)
 
   const fetchVmTools = async (targetSpace = vmToolSpace) => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/admin/vm-tools/files?scope=${encodeURIComponent(targetSpace)}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setVmToolFiles(await res.json())
@@ -842,14 +792,12 @@ export default function AdminDashboard() {
     setVmToolUploading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     const formData = new FormData()
     formData.append('file', toolFileToUpload)
 
     try {
       const res = await fetch(`/api/admin/vm-tools/files?scope=${encodeURIComponent(vmToolSpace)}`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` },
         body: formData
       })
       const data = await res.json()
@@ -873,11 +821,9 @@ export default function AdminDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/admin/vm-tools/files/${encodeURIComponent(fname)}?scope=${encodeURIComponent(vmToolSpace)}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Failed to delete file')
@@ -894,11 +840,9 @@ export default function AdminDashboard() {
     setVmToolSyncing(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/admin/vm-tools/sync-vms', {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Failed to sync Drive D: to active VMs')
@@ -1343,9 +1287,7 @@ export default function AdminDashboard() {
                                   <tr 
                                     key={c.id} 
                                     onClick={async () => {
-                                      const token = localStorage.getItem('malsec_token')
                                       const res = await fetch(`/api/classes/${c.id}`, {
-                                        headers: { 'Authorization': `Bearer ${token}` }
                                       })
                                       if (res.ok) setSelectedClass(await res.json())
                                     }}

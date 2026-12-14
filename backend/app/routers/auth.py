@@ -3,14 +3,14 @@ import threading
 import secrets
 from collections import defaultdict
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.config import settings
 from app.models import User, UserSession, AuditLog
 from app.schemas import Token, LoginSchema, UserOut, PasswordChange, ProfileUpdate
-from app.security import verify_password, create_access_token, get_current_user, get_current_session, get_password_hash
+from app.security import verify_password, create_access_token, get_current_user, get_current_session, get_password_hash, AUTH_COOKIE, CSRF_COOKIE
 from app.request_utils import get_client_ip
 from app.logging_config import logger
 from app.services.session_service import lock_user, get_active_session, revoke_sessions, cleanup_user, token_hash
@@ -75,9 +75,23 @@ login_limiter = LoginRateLimiter(max_user_ip_attempts=10, max_global_ip_attempts
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
+def set_auth_cookies(response: Response, access_token: str, csrf_token: str) -> None:
+    """JWT chỉ nằm trong cookie HttpOnly; cookie CSRF đọc được để FE gửi lại qua header."""
+    max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    common = {"max_age": max_age, "secure": settings.AUTH_COOKIE_SECURE, "samesite": "strict"}
+    response.set_cookie(AUTH_COOKIE, access_token, path="/api", httponly=True, **common)
+    response.set_cookie(CSRF_COOKIE, csrf_token, path="/", httponly=False, **common)
+
+
+def clear_auth_cookies(response: Response) -> None:
+    common = {"secure": settings.AUTH_COOKIE_SECURE, "samesite": "strict"}
+    response.delete_cookie(AUTH_COOKIE, path="/api", httponly=True, **common)
+    response.delete_cookie(CSRF_COOKIE, path="/", **common)
+
+
 @router.post("/login", response_model=Token)
-def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_db)):
-    """User authentication endpoint returning JWT access token with diagnostic logging."""
+def login(login_data: LoginSchema, request: Request, response: Response, db: Session = Depends(get_db)):
+    """Đăng nhập: JWT trả qua Set-Cookie HttpOnly; Secure; SameSite=Strict, không nằm trong JSON."""
     cleaned_username = login_data.username.strip() if login_data.username else ""
     client_ip = get_client_ip(request)
 
@@ -146,9 +160,10 @@ def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_d
     
     # Tạo JWT và lưu phiên đăng nhập trong cùng transaction đang khóa user.
     session_id = secrets.token_hex(16)
+    csrf_token = secrets.token_urlsafe(32)
     expires_at = (datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)).replace(microsecond=0)
     access_token = create_access_token(
-        data={"sub": user.username, "role": user.role, "sid": session_id, "exp": expires_at}
+        data={"sub": user.username, "role": user.role, "sid": session_id, "csrf": csrf_token, "exp": expires_at}
     )
     db.add(UserSession(
         id=session_id,
@@ -171,9 +186,8 @@ def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_d
     logger.info(
         f"[AUTH_SUCCESS] Login SUCCESS: User '{user.username}' (UserID: {user.id}, Role: {user.role}) | IP: {client_ip}"
     )
+    set_auth_cookies(response, access_token, csrf_token)
     return {
-        "access_token": access_token,
-        "token_type": "bearer",
         "role": user.role,
         "full_name": user.full_name,
         "username": user.username,
@@ -253,6 +267,7 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
 
 @router.post("/logout")
 def logout(
+    response: Response,
     db: Session = Depends(get_db),
     current_session: UserSession = Depends(get_current_session)
 ):
@@ -260,6 +275,7 @@ def logout(
     lock_user(db, current_session.user_id)
     revoke_sessions(db, current_session.user_id, current_session.id)
     db.commit()
+    clear_auth_cookies(response)
     # Retry is safe: LMS revocation is already durable even if Guacamole is down.
     try:
         cleanup_user(current_session.user_id)
@@ -305,6 +321,7 @@ def update_profile(
 def change_password(
     payload: PasswordChange,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     current_session: UserSession = Depends(get_current_session)
@@ -321,6 +338,7 @@ def change_password(
     current_user.password_hash = get_password_hash(payload.new_password)
     revoke_sessions(db, current_user.id)
     db.commit()
+    clear_auth_cookies(response)
     try:
         cleanup_user(current_user.id)
     except HTTPException:

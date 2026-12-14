@@ -274,20 +274,14 @@ export default function Login() {
   const { user, login } = useAuth()
   const navigate = useNavigate()
 
-  // Load Remembered Credentials from LocalStorage
+  // Load remembered username. Passwords are never stored in browser storage
+  // (any script on the origin could read them); purge copies saved by older builds.
   useEffect(() => {
-    try {
-      const savedUser = localStorage.getItem('malsec_saved_username')
-      const savedPass = localStorage.getItem('malsec_saved_password')
-      if (savedUser) {
-        setUsername(savedUser)
-        setRememberMe(true)
-      }
-      if (savedPass) {
-        setPassword(atob(savedPass))
-      }
-    } catch {
-      // Ignore if decoding fails
+    localStorage.removeItem('malsec_saved_password')
+    const savedUser = localStorage.getItem('malsec_saved_username')
+    if (savedUser) {
+      setUsername(savedUser)
+      setRememberMe(true)
     }
   }, [])
 
@@ -320,13 +314,11 @@ export default function Login() {
       return
     }
 
-    // Handle Remember Password
+    // Remember username only
     if (rememberMe) {
       localStorage.setItem('malsec_saved_username', username)
-      localStorage.setItem('malsec_saved_password', btoa(password))
     } else {
       localStorage.removeItem('malsec_saved_username')
-      localStorage.removeItem('malsec_saved_password')
     }
 
     setError('')
@@ -348,11 +340,12 @@ export default function Login() {
       }
 
       // Store session in AuthContext
+      // JWT arrives as an HttpOnly cookie; only the non-secret profile is kept client-side.
       login({
         username: data.username,
         full_name: data.full_name,
         role: data.role
-      }, data.access_token)
+      })
 
       // Navigate by role
       if (data.role === 'admin') {
@@ -453,7 +446,7 @@ export default function Login() {
             />
           </div>
 
-          {/* Remember Password Checkbox */}
+          {/* Remember Username Checkbox */}
           <div style={{
             display: 'flex',
             alignItems: 'center',
@@ -480,7 +473,7 @@ export default function Login() {
                   cursor: 'pointer'
                 }}
               />
-              <span>Remember password</span>
+              <span>Remember username</span>
             </label>
 
             <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>

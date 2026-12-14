@@ -329,11 +329,9 @@ export default function InstructorDashboard() {
     setPreviewVmLoading(true)
     setPreviewVmError('')
     setPreviewSessions([])
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vm-session`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       const contentType = res.headers.get('content-type') || ''
       let data = {}
@@ -361,7 +359,7 @@ export default function InstructorDashboard() {
     setPreviewScreenshotLoading(true)
     try {
       const res = await fetch(`/api/labs/${previewLabData.id}/vm-screenshot?lab_vm_id=${previewActiveId}`, {
-        method: 'POST', headers: { Authorization: `Bearer ${localStorage.getItem('malsec_token')}` }
+        method: 'POST'
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not capture VM screenshot')
@@ -374,11 +372,9 @@ export default function InstructorDashboard() {
     if (!previewLabData || !previewVmInfo) return
     if (!window.confirm('Reset this instructor preview VM back to clean template state?')) return
     setPreviewVmLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${previewLabData.id}/vm-rollback?lab_vm_id=${previewActiveId}`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
@@ -395,10 +391,8 @@ export default function InstructorDashboard() {
 
 
   const fetchPveTemplates = async () => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/labs/templates/proxmox', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const data = await res.json()
@@ -414,11 +408,9 @@ export default function InstructorDashboard() {
   }
 
   const fetchAvailableVmTools = async () => {
-    const token = localStorage.getItem('malsec_token')
     setLoadingVmTools(true)
     try {
       const res = await fetch('/api/labs/vm-tools/available-files', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const data = await res.json()
@@ -432,11 +424,9 @@ export default function InstructorDashboard() {
   }
 
   const fetchMyVmTools = async (targetScope = myVmToolScope) => {
-    const token = localStorage.getItem('malsec_token')
     setLoadingMyVmTools(true)
     try {
       const res = await fetch(`/api/labs/vm-tools/my-files?scope=${encodeURIComponent(targetScope)}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const data = await res.json()
@@ -455,7 +445,6 @@ export default function InstructorDashboard() {
     setMyVmToolUploading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     const formData = new FormData()
     formData.append('file', myVmToolFileToUpload)
     formData.append('scope', myVmToolScope)
@@ -463,7 +452,6 @@ export default function InstructorDashboard() {
     try {
       const res = await fetch('/api/labs/vm-tools/my-files', {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` },
         body: formData
       })
       const data = await res.json()
@@ -488,11 +476,9 @@ export default function InstructorDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/vm-tools/my-files/${encodeURIComponent(filename)}?scope=${encodeURIComponent(myVmToolScope)}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Failed to delete tool file')
@@ -507,10 +493,8 @@ export default function InstructorDashboard() {
   }
 
   const fetchRuntimeConfig = async () => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/config/client', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) return
       const data = await res.json()
@@ -648,13 +632,11 @@ export default function InstructorDashboard() {
     if (!classId) return
     setAnalyticsLoading(true)
     setError('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const url = labId 
         ? `/api/classes/${classId}/analytics?lab_id=${labId}`
         : `/api/classes/${classId}/analytics`
       const res = await fetch(url, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
@@ -675,10 +657,8 @@ export default function InstructorDashboard() {
     if (!classId) return
     setGradebookLoading(true)
     setError('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/classes/${classId}/gradebook`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
@@ -698,10 +678,8 @@ export default function InstructorDashboard() {
   const openExtRequestsModal = async (lab) => {
     setExtRequestsLab(lab)
     setShowExtRequestsModal(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${lab.id}/extension-requests`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setExtRequestsList(await res.json())
@@ -715,7 +693,6 @@ export default function InstructorDashboard() {
     setError('')
     setSuccess('')
     setExtActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
     const extendedDeadline = extResponseDates[requestId] || ''
     const responseNote = extResponseNotes[requestId] || ''
 
@@ -730,7 +707,6 @@ export default function InstructorDashboard() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           status: approved ? 'approved' : 'rejected',
@@ -788,14 +764,12 @@ export default function InstructorDashboard() {
     if (!confirm(confirmMsg)) return
 
     setExtActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/labs/${extRequestsLab.id}/extension-requests/batch-respond`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           request_ids: targetIds,
@@ -831,10 +805,8 @@ export default function InstructorDashboard() {
 
   // --- DIRECT MESSAGING (CHAT) HANDLERS ---
   const fetchAvailableRecipients = async () => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/messages/available-recipients', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setAvailableRecipients(await res.json())
@@ -848,11 +820,9 @@ export default function InstructorDashboard() {
     setShowChatModal(true)
     setShowNewChatPicker(false)
     setSearchRecipientQuery('')
-    const token = localStorage.getItem('malsec_token')
     try {
       fetchAvailableRecipients()
       const res = await fetch('/api/messages/contacts', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const contactList = await res.json()
@@ -882,10 +852,8 @@ export default function InstructorDashboard() {
   const selectContact = async (contact) => {
     setActiveContact(contact)
     setChatLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/messages/conversation/${contact.id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setChatMessages(await res.json())
@@ -902,13 +870,11 @@ export default function InstructorDashboard() {
     if (!chatInput.trim() || !activeContact) return
     const content = chatInput.trim()
     setChatInput('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/messages/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           recipient_id: activeContact.id,
@@ -920,7 +886,6 @@ export default function InstructorDashboard() {
         setChatMessages(prev => [...prev, newMsg])
         // Refresh contact list to show updated conversation time
         const contactRes = await fetch('/api/messages/contacts', {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         if (contactRes.ok) setChatContacts(await contactRes.json())
       } else {
@@ -933,11 +898,8 @@ export default function InstructorDashboard() {
   }
 
   const fetchUnreadCount = async () => {
-    const token = localStorage.getItem('malsec_token')
-    if (!token) return
     try {
       const res = await fetch('/api/messages/unread-count', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const data = await res.json()
@@ -953,8 +915,6 @@ export default function InstructorDashboard() {
     fetchUnreadCount()
     const timer = setInterval(async () => {
       fetchUnreadCount()
-      const token = localStorage.getItem('malsec_token')
-      if (!token) return
 
       // If chat modal is open, silently refresh active conversation & contacts
       if (showChatModalRef.current) {
@@ -962,7 +922,6 @@ export default function InstructorDashboard() {
         if (currentTarget) {
           try {
             const res = await fetch(`/api/messages/conversation/${currentTarget.id}`, {
-              headers: { 'Authorization': `Bearer ${token}` }
             })
             if (res.ok) {
               const freshMsgs = await res.json()
@@ -986,7 +945,6 @@ export default function InstructorDashboard() {
         }
         try {
           const contactRes = await fetch('/api/messages/contacts', {
-            headers: { 'Authorization': `Bearer ${token}` }
           })
           if (contactRes.ok) {
             const updatedContacts = await contactRes.json()
@@ -1008,10 +966,8 @@ export default function InstructorDashboard() {
   // --- CLASSROOM STREAM (POSTS & COMMENTS) HANDLERS ---
   const fetchClassPosts = async (classId) => {
     setStreamLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/class/${classId}/posts`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setClassPosts(await res.json())
@@ -1026,13 +982,11 @@ export default function InstructorDashboard() {
   const handleCreatePost = async (e) => {
     e.preventDefault()
     if (!postContent.trim() || !selectedClass) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/class/${selectedClass.id}/posts`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ content: postContent.trim() })
       })
@@ -1048,13 +1002,11 @@ export default function InstructorDashboard() {
   const handleAddComment = async (postId) => {
     const text = (commentInputs[postId] || '').trim()
     if (!text) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/posts/${postId}/comments`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ content: text })
       })
@@ -1069,11 +1021,9 @@ export default function InstructorDashboard() {
 
   const handleDeletePost = async (postId) => {
     if (!confirm('Are you sure you want to delete this post?')) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/posts/${postId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         fetchClassPosts(selectedClass.id)
@@ -1181,18 +1131,15 @@ export default function InstructorDashboard() {
   const fetchData = async () => {
     setLoading(true)
     setError('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       // 1. Fetch Labs
       const lRes = await fetch('/api/labs/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (lRes.ok) setLabs(await lRes.json())
 
       // 2. Fetch Classes
       const cRes = await fetch('/api/classes/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (cRes.ok) {
         const clsData = await cRes.json()
@@ -1205,13 +1152,11 @@ export default function InstructorDashboard() {
 
       // 3. Fetch All Students (for class management search/assign)
       const sRes = await fetch('/api/users/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (sRes.ok) setAllStudents(await sRes.json())
 
       // 4. Fetch Semesters list (configured by Admin)
       const semRes = await fetch('/api/semesters/', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (semRes.ok) setSemestersList(await semRes.json())
 
@@ -1345,11 +1290,9 @@ export default function InstructorDashboard() {
     setLoading(true)
     setError('')
     setSelectedLab(lab)
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/submissions/lab/${lab.id}/all`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) throw new Error('Unable to load student submissions')
       const data = await res.json()
@@ -1359,7 +1302,6 @@ export default function InstructorDashboard() {
 
       // Fetch class students for individual extensions
       const classRes = await fetch(`/api/classes/${lab.class_id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (classRes.ok) {
         const classData = await classRes.json()
@@ -1385,14 +1327,12 @@ export default function InstructorDashboard() {
     setStudentGradingActiveLabIndex(defaultLabIndex)
     setActiveSubmission(null)
 
-    const token = localStorage.getItem('malsec_token')
     try {
       // Ensure class has full student list populated (Gradebook/Analytics use list view which lacks users)
       let resolvedClass = cls
       if (!cls.users || cls.users.length === 0) {
         try {
           const clsRes = await fetch(`/api/classes/${cls.id}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
           })
           if (clsRes.ok) {
             resolvedClass = await clsRes.json()
@@ -1408,7 +1348,6 @@ export default function InstructorDashboard() {
       }
 
       const res = await fetch(`/api/submissions/class/${cls.id}/student/${student.id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
@@ -1459,8 +1398,7 @@ export default function InstructorDashboard() {
   // Document Preview Handler (PDF / DOCX)
   const handleOpenDocPreview = async (attachment) => {
     if (!attachment || !attachment.filepath) return
-    const token = localStorage.getItem('malsec_token')
-    const fileUrl = `/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&token=${token}`
+    const fileUrl = `/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`
     const filename = attachment.original_filename || 'document'
     const ext = filename.split('.').pop().toLowerCase()
 
@@ -1559,14 +1497,12 @@ export default function InstructorDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/submissions/${activeSubmission.id}/grade`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           score: parseFloat(score),
@@ -1610,15 +1546,13 @@ export default function InstructorDashboard() {
   // CSV Grade Export
   const handleExportCSV = () => {
     if (!selectedLab) return
-    const token = localStorage.getItem('malsec_token')
-    window.open(`/api/submissions/lab/${selectedLab.id}/export?token=${token}`, '_blank')
+    window.open(`/api/submissions/lab/${selectedLab.id}/export`, '_blank')
   }
 
   // Bulk ZIP Reports Download
   const handleBulkDownload = () => {
     if (!selectedLab) return
-    const token = localStorage.getItem('malsec_token')
-    window.open(`/api/submissions/lab/${selectedLab.id}/bulk-download?token=${token}`, '_blank')
+    window.open(`/api/submissions/lab/${selectedLab.id}/bulk-download`, '_blank')
   }
 
   // Individual extension handler
@@ -1629,14 +1563,12 @@ export default function InstructorDashboard() {
     setError('')
     setModalError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/extensions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ [extensionStudent]: extensionDeadline })
       })
@@ -1700,7 +1632,6 @@ export default function InstructorDashboard() {
     setUploadingLabAttachment(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const uploadedList = []
@@ -1710,7 +1641,6 @@ export default function InstructorDashboard() {
 
         const res = await fetch('/api/labs/upload-attachment', {
           method: 'POST',
-          headers: { 'Authorization': `Bearer ${token}` },
           body: formData
         })
 
@@ -1769,7 +1699,6 @@ export default function InstructorDashboard() {
     setError('')
     setModalError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const deadlinePayload = deadline.length === 16 ? `${deadline}:00` : deadline
@@ -1817,7 +1746,6 @@ export default function InstructorDashboard() {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
           },
           body: JSON.stringify(payload)
         })
@@ -1826,7 +1754,6 @@ export default function InstructorDashboard() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
           },
           body: JSON.stringify(payload)
         })
@@ -1945,12 +1872,10 @@ export default function InstructorDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/labs/${labId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Error deleting lab')
@@ -1993,7 +1918,6 @@ export default function InstructorDashboard() {
     setError('')
     setModalError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const deadlinePayload = cloneNewDeadline 
@@ -2009,7 +1933,6 @@ export default function InstructorDashboard() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify(payload)
       })
@@ -2031,10 +1954,8 @@ export default function InstructorDashboard() {
   // VM Manager Handlers
   const fetchLabVms = async (labId) => {
     setVmActionLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vms`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setStudentVms(await res.json())
@@ -2059,13 +1980,11 @@ export default function InstructorDashboard() {
 
     setVmActionLoading(true)
     setModalError('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vms/${vmid}/control`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ action })
       })
@@ -2089,13 +2008,11 @@ export default function InstructorDashboard() {
 
     setVmActionLoading(true)
     setModalError('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/vms/batch-control`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ action })
       })
@@ -2111,10 +2028,8 @@ export default function InstructorDashboard() {
 
   // Fetch details of a single class (includes students)
   const fetchClassDetails = async (classId) => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/classes/${classId}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const data = await res.json()
@@ -2140,14 +2055,12 @@ export default function InstructorDashboard() {
     setError('')
     setModalError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/classes/${selectedClass.id}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           semester: editClassSemester.trim() || 'unknown',
@@ -2176,7 +2089,6 @@ export default function InstructorDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     const student_ids = studentIdsInput
       .split(/[\s,]+/)
@@ -2188,7 +2100,6 @@ export default function InstructorDashboard() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ student_ids })
       })
@@ -2213,13 +2124,11 @@ export default function InstructorDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/classes/${selectedClass.id}/students`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ student_ids: [studentId] })
       })
@@ -2243,11 +2152,9 @@ export default function InstructorDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/classes/${selectedClass.id}/students/${studentId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) {
         const data = await res.json()
@@ -2282,7 +2189,6 @@ export default function InstructorDashboard() {
     setError('')
     setModalError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const body = {
         full_name: studentFullName,
@@ -2296,7 +2202,6 @@ export default function InstructorDashboard() {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify(body)
       })
@@ -5721,7 +5626,7 @@ export default function InstructorDashboard() {
                                     </button>
                                   )}
                                   <a 
-                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true&token=${localStorage.getItem('malsec_token')}`} 
+                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                     className="btn btn-secondary" 
                                     style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
                                     target="_blank" 
@@ -5814,10 +5719,10 @@ export default function InstructorDashboard() {
                                       {ext in {png:1, jpg:1, jpeg:1} ? (
                                         <div style={{ background: '#000', padding: '10px', borderRadius: '8px', display: 'inline-block', maxWidth: '100%' }}>
                                           <img 
-                                            src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&token=${localStorage.getItem('malsec_token')}`} 
+                                            src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`} 
                                             alt="Screenshot" 
                                             style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
-                                            onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&token=${localStorage.getItem('malsec_token')}`, '_blank')}
+                                            onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`, '_blank')}
                                           />
                                         </div>
                                       ) : ext === 'zip' ? (
@@ -5832,7 +5737,7 @@ export default function InstructorDashboard() {
                                           </div>
                                           <div style={{ marginTop: '8px' }}>
                                             <a 
-                                              href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true&token=${localStorage.getItem('malsec_token')}`} 
+                                              href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                               className="btn btn-secondary" 
                                               style={{ padding: '5px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                                               target="_blank" 
@@ -5858,7 +5763,7 @@ export default function InstructorDashboard() {
 
                                           {/* RAW DOWNLOAD BUTTON */}
                                           <a 
-                                            href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true&token=${localStorage.getItem('malsec_token')}`} 
+                                            href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                             className="btn btn-secondary" 
                                             style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
                                             target="_blank" 
@@ -6313,10 +6218,10 @@ export default function InstructorDashboard() {
                                               {ext in {png:1, jpg:1, jpeg:1} ? (
                                                 <div style={{ background: '#000', padding: '10px', borderRadius: '8px', display: 'inline-block', maxWidth: '100%' }}>
                                                   <img 
-                                                    src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&token=${localStorage.getItem('malsec_token')}`} 
+                                                    src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`} 
                                                     alt="Screenshot" 
                                                     style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
-                                                    onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&token=${localStorage.getItem('malsec_token')}`, '_blank')}
+                                                    onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`, '_blank')}
                                                   />
                                                 </div>
                                               ) : ext === 'zip' ? (
@@ -6330,7 +6235,7 @@ export default function InstructorDashboard() {
                                                   </div>
                                                   <div style={{ marginTop: '8px' }}>
                                                     <a 
-                                                      href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true&token=${localStorage.getItem('malsec_token')}`} 
+                                                      href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                                       className="btn btn-secondary" 
                                                       style={{ padding: '5px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                                                       target="_blank" 
@@ -6354,7 +6259,7 @@ export default function InstructorDashboard() {
                                                   )}
 
                                                   <a 
-                                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true&token=${localStorage.getItem('malsec_token')}`} 
+                                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                                     className="btn btn-secondary" 
                                                     style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
                                                     target="_blank" 
