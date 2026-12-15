@@ -3,10 +3,7 @@ export function submissionFileUrl(path, download = false) {
 }
 
 export async function fetchFile(url, signal) {
-  const response = await fetch(url, {
-    headers: { 'Authorization': `Bearer ${localStorage.getItem('malsec_token')}` },
-    signal
-  })
+  const response = await fetch(url, { signal })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
     throw new Error(error.detail || `Unable to access file (HTTP ${response.status})`)

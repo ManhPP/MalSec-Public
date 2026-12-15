@@ -13,8 +13,8 @@ ENV VITE_DEV_PORT=${VITE_DEV_PORT}
 ENV VITE_API_PROXY_TARGET=${VITE_API_PROXY_TARGET}
 ENV VITE_API_PROXY_SECURE=${VITE_API_PROXY_SECURE}
 
-COPY package.json ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts
 
 COPY . .
 RUN npm run build

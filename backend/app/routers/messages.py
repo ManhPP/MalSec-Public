@@ -153,6 +153,12 @@ def get_conversation(
     current_user: User = Depends(require_any_user)
 ):
     """Lấy toàn bộ lịch sử tin nhắn 1-1 giữa người dùng hiện tại và đối phương, đồng thời đánh dấu đã đọc"""
+    other_user = db.query(User).filter(User.id == other_user_id).first()
+    if not other_user:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng")
+    if not _can_message(db, current_user, other_user):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền đọc hội thoại với người dùng này")
+
     messages = db.query(DirectMessage).filter(
         or_(
             and_(DirectMessage.sender_id == current_user.id, DirectMessage.recipient_id == other_user_id),

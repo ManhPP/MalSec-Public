@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Sao chép và cài đặt các thư viện Python
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements.txt
 
 # Tạo thư mục lưu file upload của sinh viên
 RUN mkdir -p /app/uploads
@@ -21,4 +21,4 @@ RUN mkdir -p /app/uploads
 # Sao chép toàn bộ mã nguồn backend
 COPY . .
 
-ENTRYPOINT ["uvicorn", "app.main:app"]
+ENTRYPOINT ["uvicorn", "app.main:app", "--no-proxy-headers"]

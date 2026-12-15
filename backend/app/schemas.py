@@ -6,7 +6,9 @@ from app.password_policy import validate_password
 
 # --- TOKEN & LOGIN SCHEMAS ---
 class Token(BaseModel):
-    # JWT không trả trong JSON; trình duyệt nhận qua Set-Cookie HttpOnly.
+    # Trả token cho API client; trình duyệt dùng cookie HttpOnly.
+    access_token: str
+    token_type: str
     role: str
     full_name: str
     username: str

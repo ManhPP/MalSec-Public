@@ -114,7 +114,7 @@ def clear_auth_cookies(response: Response) -> None:
 
 @router.post("/login", response_model=Token)
 def login(login_data: LoginSchema, request: Request, response: Response, db: Session = Depends(get_db)):
-    """Đăng nhập: JWT trả qua Set-Cookie HttpOnly; Secure; SameSite=Strict, không nằm trong JSON."""
+    """Đăng nhập: cùng JWT được trả qua cookie HttpOnly và JSON cho API client."""
     cleaned_username = login_data.username.strip() if login_data.username else ""
     client_ip = get_client_ip(request)
     request.state.login_username = cleaned_username  # để handler 401/403/429 ghi audit login_failed (TC-099)
@@ -213,7 +213,10 @@ def login(login_data: LoginSchema, request: Request, response: Response, db: Ses
         f"[AUTH_SUCCESS] Login SUCCESS: User '{user.username}' (UserID: {user.id}, Role: {user.role}) | IP: {client_ip}"
     )
     set_auth_cookies(response, access_token, csrf_token)
+    response.headers["Cache-Control"] = "no-store"
     return {
+        "access_token": access_token,
+        "token_type": "bearer",
         "role": user.role,
         "full_name": user.full_name,
         "username": user.username,

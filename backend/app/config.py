@@ -67,6 +67,14 @@ class Settings:
         )
         # Cookie phiên luôn Secure; chỉ đặt false khi thử qua HTTP không phải localhost.
         self.AUTH_COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "true").strip().lower() != "false"
+        # Chỉ proxy có địa chỉ trong danh sách này được cung cấp X-Real-IP.
+        try:
+            self.TRUSTED_PROXY_NETWORKS = [
+                ipaddress.ip_network(value.strip(), strict=False)
+                for value in os.getenv("TRUSTED_PROXY_IPS", "").split(",") if value.strip()
+            ]
+        except ValueError as exc:
+            raise RuntimeError("TRUSTED_PROXY_IPS must contain IP addresses or CIDRs") from exc
 
         # Initial deployment seed. These values are only used for an empty database.
         self.INITIAL_ADMIN_USERNAME = _required_env("INITIAL_ADMIN_USERNAME")

@@ -29,12 +29,12 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 def request_token(request: Request, bearer: Optional[str] = None) -> tuple[Optional[str], bool]:
     """Trả về (token, lấy_từ_cookie). Header Authorization được ưu tiên cho Swagger/script."""
-    if bearer is None:
-        authorization = request.headers.get("Authorization") or ""
-        if authorization.startswith("Bearer "):
-            bearer = authorization.partition(" ")[2].strip()
-    if bearer:
+    if bearer is not None:
         return bearer, False
+    authorization = request.headers.get("Authorization") or ""
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() == "bearer":
+        return token.strip(), False
     return request.cookies.get(AUTH_COOKIE), True
 
 # bcrypt tốn CPU: giới hạn số phép kiểm mật khẩu chạy cùng lúc để tải đăng nhập

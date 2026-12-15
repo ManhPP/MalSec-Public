@@ -24,10 +24,13 @@ def get_vm_session(token: str, db: Session) -> UserSession:
 @router.post("/guacamole/api/tokens")
 def confirm_guacamole_session(
     request: Request,
-    token: str = Form(...),
+    token: str | None = Form(None),
     db: Session = Depends(get_db)
 ):
     """Xác nhận token đã cấp, đặt cookie để Nginx nhận diện HTTP/WebSocket tunnel."""
+    token = token or request.cookies.get(GUAC_COOKIE)
+    if not token:
+        raise HTTPException(status_code=403, detail="VM session credentials required")
     session = get_vm_session(token, db)
     response = JSONResponse(get_guacamole_auth(session))
     response.headers["Cache-Control"] = "no-store"
