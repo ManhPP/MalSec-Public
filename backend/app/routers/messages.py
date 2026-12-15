@@ -172,6 +172,30 @@ def get_conversation(
     return messages
 
 
+def _can_message(db: Session, sender: User, recipient: User) -> bool:
+    """Kiểm tra quan hệ được phép nhắn tin giữa người gửi và người nhận."""
+    if sender.role == "admin":
+        return True
+
+    shares_class = bool(
+        {c.id for c in (sender.classes or [])} & {c.id for c in (recipient.classes or [])}
+    )
+    if sender.role == "student" and recipient.role in ("lecturer", "admin") and shares_class:
+        return True
+    if sender.role == "lecturer" and recipient.role == "student" and shares_class:
+        return True
+
+    # Cho phép trả lời nếu người nhận đã từng chủ động nhắn cho người gửi
+    replied_to = db.query(DirectMessage.id).filter(
+        DirectMessage.sender_id == recipient.id,
+        DirectMessage.recipient_id == sender.id
+    ).first()
+    if replied_to and not (sender.role == "student" and recipient.role == "student"):
+        return True
+
+    return sender.role == "lecturer" and recipient.role in ("lecturer", "admin")
+
+
 @router.post("/", response_model=DirectMessageOut)
 def send_direct_message(
     payload: DirectMessageCreate,
@@ -189,6 +213,12 @@ def send_direct_message(
     # QUY TẮC BẢO MẬT: Sinh viên KHÔNG được phép nhắn tin riêng cho sinh viên khác
     if current_user.role == "student" and recipient.role == "student":
         raise HTTPException(status_code=403, detail="Sinh viên chỉ có thể nhắn tin cho Giảng viên, không được phép nhắn tin riêng cho sinh viên khác")
+
+    # QUY TẮC BẢO MẬT: Sinh viên chỉ nhắn cho giảng viên/admin thuộc lớp của mình;
+    # giảng viên chỉ nhắn cho sinh viên thuộc lớp mình phụ trách (khớp với /available-recipients).
+    # Ngoại lệ: được trả lời người đã chủ động nhắn cho mình trước đó.
+    if not _can_message(db, current_user, recipient):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền nhắn tin cho người dùng này")
 
     clean_content = payload.content.strip()
     if not clean_content:

@@ -381,11 +381,18 @@ class SubmissionOut(BaseModel):
     plagiarism_score: float
     plagiarism_details: Optional[List[Dict[str, Any]]] = []
 
+    @field_validator("answers", mode="before")
+    @classmethod
+    def _coerce_answers(cls, value):
+        # Dữ liệu cũ có thể bị lưu sai kiểu (list/chuỗi); trả về dict rỗng thay vì lỗi 500
+        return value if isinstance(value, dict) else {}
+
     class Config:
         from_attributes = True
 
 class GradeSubmissionSchema(BaseModel):
-    score: float
+    # Thang điểm 0 - 10 (không chấp nhận NaN/Infinity)
+    score: float = Field(..., ge=0, le=10, allow_inf_nan=False)
     comment: Optional[str] = None
     request_resubmit: Optional[bool] = False
 
