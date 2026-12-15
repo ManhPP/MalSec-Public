@@ -14,6 +14,7 @@ from app.request_utils import get_client_ip
 from app.schemas import LabOut, LabCreate, LabUpdate, LabClone, ExtensionRequestCreate, ExtensionRequestRespond, ExtensionRequestBatchRespond, ExtensionRequestOut, VMLeasePayload
 from app.security import require_lecturer, require_student, get_current_user, get_current_session, require_any_user
 from app.services.file_service import FileService
+from app.services.iso_tool_service import IsoToolService
 
 router = APIRouter(prefix="/labs", tags=["Labs"])
 
@@ -134,6 +135,12 @@ def _validate_lab_vm(configuration: LabVM, enabled: bool) -> None:
     if not configuration.vm_password:
         raise HTTPException(status_code=422, detail="Vui lòng nhập mật khẩu kết nối máy ảo")
 
+def _validate_lab_iso_selection(configuration: LabVM, user: User, db: Session) -> None:
+    IsoToolService.validate_iso_selection(
+        configuration.vm_drive_files or [], user.username, db=db, allow_all_private=user.role == "admin",
+    )
+
+
 def _validate_exam_submission_vms(definitions: List[LabVM], is_exam_mode: bool) -> None:
     selected = sum(bool(configuration.is_exam_submission_vm) for configuration in definitions)
     
@@ -185,6 +192,8 @@ def create_lab(
         definitions.append(configuration)
 
     _validate_exam_submission_vms(definitions, bool(lab_data.is_exam_mode))
+    for configuration in definitions:
+        _validate_lab_iso_selection(configuration, current_user, db)
 
     new_lab = Lab(
         title=lab_data.title,
@@ -212,8 +221,10 @@ def create_lab(
     for configuration in new_lab.vms:
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(new_lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    new_lab.id, configuration.id, configuration.vm_drive_files,
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Lab {new_lab.id}, "
                              f"VM configuration {configuration.id}: {e}")
@@ -278,12 +289,17 @@ def update_lab(
     iso_changed = []
     candidates = {}
     for definition_id, definition in definitions.items():
+        definition_changes = changes.get(definition_id, {})
         candidate = LabVM(**{
             key: getattr(definition, key) for key in
             ("template_vmid", "is_linked_clone", *editable_fields)})
-        for key, value in changes.get(definition_id, {}).items():
+        for key, value in definition_changes.items():
             setattr(candidate, key, value)
         _validate_lab_vm(candidate, bool(enabled))
+        if "vm_drive_files" in definition_changes or (
+            "vm_drive_mode" in definition_changes and candidate.vm_drive_mode == "custom"
+        ):
+            _validate_lab_iso_selection(candidate, current_user, db)
         if (candidate.vm_drive_mode, candidate.vm_drive_files) != (
                 definition.vm_drive_mode, definition.vm_drive_files):
             iso_changed.append(definition_id)
@@ -339,8 +355,10 @@ def update_lab(
         configuration = definitions[definition_id]
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    lab.id, configuration.id, configuration.vm_drive_files,
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
                 iso_name = IsoToolService.get_lab_iso_basename(lab.id, configuration.id)
                 IsoToolService.sync_to_running_vms(lab_id=lab.id, lab_vm_id=configuration.id, iso_name=iso_name)
             except Exception as e:
@@ -469,6 +487,9 @@ def clone_lab(
     if current_user.role == "lecturer" and current_user not in target_class.users:
         raise HTTPException(status_code=403, detail="Bạn không có quyền giao bài cho lớp học phần đích này")
 
+    for configuration in source_lab.vms:
+        _validate_lab_iso_selection(configuration, current_user, db)
+
     # Sao chép độc lập các tệp đính kèm sang bản ghi và file vật lý mới để tránh việc xóa một bài lab làm mất file của bài lab kia
     cloned_attachments = []
     if source_lab.attachment_files:
@@ -523,8 +544,10 @@ def clone_lab(
     for configuration in cloned_lab.vms:
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(cloned_lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    cloned_lab.id, configuration.id, configuration.vm_drive_files,
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
                 logger.info(f"[LABS] Custom ISO built for Cloned Lab {cloned_lab.id}, configuration {configuration.id}")
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Cloned Lab {cloned_lab.id}: {e}")
@@ -822,10 +845,11 @@ def get_proxmox_templates(
 def get_available_vm_tool_files(
     current_user: User = Depends(require_lecturer)
 ):
-    """API Liệt kê danh sách các file trong kho công cụ ổ D: (bao gồm kho chung và các không gian riêng)"""
-    from app.services.iso_tool_service import IsoToolService
+    """Liệt kê nguồn công cụ ISO trong phạm vi người gọi được phép sử dụng."""
     try:
-        return IsoToolService.list_all_available_files()
+        return IsoToolService.list_available_files_for(
+            current_user.username, allow_all_private=current_user.role == "admin",
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -893,7 +917,17 @@ def get_or_create_vm_session(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
-        
+
+    if current_user.role == "student":
+        belongs = db.query(Class).filter(
+            Class.id == lab.class_id,
+            Class.users.any(id=current_user.id),
+        ).first()
+        if not belongs:
+            raise HTTPException(status_code=403, detail="Bạn không thuộc lớp học phần chứa bài lab này")
+        if belongs.is_blocked:
+            raise HTTPException(status_code=403, detail="Lớp học phần chứa bài lab này đang bị chặn")
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="Bài lab này không yêu cầu máy ảo thực hành")
     definitions = sorted(lab.vms, key=lambda item: item.id)
@@ -951,6 +985,21 @@ def get_or_create_vm_session(
     result = {"status": "ready", "vms": sessions}
     return result
 
+def _require_student_lab_membership(db: Session, lab: Lab, current_user: User) -> None:
+    if current_user.role != "student":
+        return
+
+    belongs = db.query(Class).filter(
+        Class.id == lab.class_id,
+        Class.users.any(id=current_user.id),
+    ).first()
+    if belongs is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Bạn không thuộc lớp học phần chứa bài lab này",
+        )
+
+
 @router.post("/{lab_id}/vm-rollback")
 def rollback_vm_session(
     lab_id: int,
@@ -963,11 +1012,13 @@ def rollback_vm_session(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     configuration = next((item for item in lab.vms if item.id == lab_vm_id), None)
     if configuration is None:
         raise HTTPException(status_code=404, detail="Cấu hình máy không thuộc bài lab")
 
-    from app.services.vm_service import VMProvisionError, rollback_student_vm
+    from app.services.vm_service import VMProvisionError, WorkspaceArchiveMismatch, rollback_student_vm
     try:
         success = rollback_student_vm(
             student_username=current_user.username,
@@ -975,6 +1026,8 @@ def rollback_vm_session(
             lab_vm_id=lab_vm_id,
             is_exam_mode=bool(lab.is_exam_mode and configuration.is_exam_submission_vm),
         )
+    except WorkspaceArchiveMismatch as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except VMProvisionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"message": "Đã gửi yêu cầu khôi phục máy ảo về bản sạch thành công", "success": success}
@@ -995,6 +1048,8 @@ def take_vm_screenshot(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="Bài lab này không kích hoạt máy ảo")
 
@@ -1042,6 +1097,8 @@ def submit_exam_from_vm(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="This lab does not have a virtual machine enabled")
 
@@ -1255,11 +1312,17 @@ def control_lab_vm(
             )
         )
 
-    from app.services.vm_service import control_student_vm
+    from app.services.vm_service import control_lab_student_vm
 
-    result = control_student_vm(vmid, action)
+    result = control_lab_student_vm(
+        vmid,
+        action,
+        lab_id=lab.id,
+        lab_vm_ids=[configuration.id for configuration in lab.vms],
+        student_usernames=[user.username for user in lab.class_.users if user.role == "student"],
+    )
     if not result["success"]:
-        raise HTTPException(status_code=500, detail=result["message"])
+        raise HTTPException(status_code=result.get("status_code", 500), detail=result["message"])
 
     # Audit log
     log = AuditLog(
@@ -1362,7 +1425,10 @@ def list_my_vm_tool_files(
             owner_map[rec.filename] = {
                 "owner_id": rec.uploaded_by_id,
                 "owner_username": rec.uploaded_by.username if rec.uploaded_by else "admin",
-                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator"
+                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator",
+                "sha256": rec.sha256,
+                "approved_sha256": rec.approved_sha256,
+                "approved_version": rec.approved_version,
             }
 
         enriched_files = []
@@ -1370,14 +1436,13 @@ def list_my_vm_tool_files(
             fname = f["filename"]
             info = owner_map.get(fname)
             if info:
-                f["owner_id"] = info["owner_id"]
-                f["owner_username"] = info["owner_username"]
-                f["owner_name"] = info["owner_name"]
+                f.update(info)
             else:
                 # Nếu file có sẵn từ trước hoặc do admin đặt trực tiếp trên host
                 f["owner_id"] = None
                 f["owner_username"] = "system"
                 f["owner_name"] = "System / Admin"
+                f["sha256"] = f["approved_sha256"] = f["approved_version"] = None
             
             # Giảng viên chỉ có quyền xóa nếu là Admin hoặc là chính chủ nhân upload file
             can_delete = (current_user.role == "admin") or (resolved_scope != "common") or (f["owner_username"] == current_user.username)
@@ -1400,24 +1465,33 @@ def upload_my_vm_tool_file(
     """API Upload file vào không gian riêng hoặc không gian chung của Giảng viên"""
     from app.services.iso_tool_service import IsoToolService
     try:
-        resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
-        result = IsoToolService.upload_file(file, scope=resolved_scope)
-        
-        # Lưu hoặc cập nhật record người sở hữu trong CSDL
-        existing_rec = db.query(VmToolFile).filter(
-            VmToolFile.filename == result['filename'],
-            VmToolFile.scope == resolved_scope
-        ).first()
+        resolved_scope = IsoToolService._sanitize_scope(
+            "common" if scope == "common" else f"lecturer_{current_user.username}"
+        )
+        filename = IsoToolService.normalize_upload_filename(file.filename)
+        IsoToolService.lock_file(db, resolved_scope, filename)
+        existing_rec = IsoToolService.get_file_record(db, resolved_scope, filename)
+        if resolved_scope == "common" and current_user.role != "admin":
+            if existing_rec is not None and existing_rec.uploaded_by_id != current_user.id:
+                raise HTTPException(status_code=403, detail="Bạn không có quyền ghi đè tệp này trong kho chung.")
+            if existing_rec is None and IsoToolService.file_exists(filename, scope=resolved_scope):
+                raise HTTPException(status_code=403, detail="Tệp trong kho chung chưa có chủ sở hữu được xác nhận.")
+
+        result = IsoToolService.upload_file(
+            file, scope=resolved_scope, approved_sha256=existing_rec.approved_sha256 if existing_rec else None,
+        )
 
         if existing_rec:
             existing_rec.uploaded_by_id = current_user.id
             existing_rec.size_bytes = result['size_bytes']
+            existing_rec.sha256 = result["sha256"]
         else:
             new_rec = VmToolFile(
                 filename=result['filename'],
                 scope=resolved_scope,
                 uploaded_by_id=current_user.id,
-                size_bytes=result['size_bytes']
+                size_bytes=result['size_bytes'],
+                sha256=result["sha256"],
             )
             db.add(new_rec)
         
@@ -1448,20 +1522,23 @@ def delete_my_vm_tool_file(
     """API Xóa file khỏi không gian riêng hoặc không gian chung (chỉ chủ sở hữu hoặc admin mới được xóa)"""
     from app.services.iso_tool_service import IsoToolService
     try:
-        resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
+        resolved_scope = IsoToolService._sanitize_scope(
+            "common" if scope == "common" else f"lecturer_{current_user.username}"
+        )
+        filename = IsoToolService.normalize_delete_filename(filename)
+        IsoToolService.lock_file(db, resolved_scope, filename)
+        rec = IsoToolService.get_file_record(db, resolved_scope, filename)
         
         # Kiểm tra quyền: nếu là không gian chung và user không phải admin
         if resolved_scope == "common" and current_user.role != "admin":
-            rec = db.query(VmToolFile).filter(
-                VmToolFile.filename == filename,
-                VmToolFile.scope == "common"
-            ).first()
             if not rec or rec.uploaded_by_id != current_user.id:
                 raise HTTPException(
                     status_code=403, 
                     detail="Permission denied: You can only delete files that you uploaded in Common Drive D:. Other instructors' or system files can only be deleted by an Administrator."
                 )
 
+        if resolved_scope == "common" and rec and rec.approved_sha256:
+            IsoToolService.rebuild_iso(db, exclude_filename=filename)
         IsoToolService.delete_file(filename, scope=resolved_scope)
         
         # Xóa record CSDL nếu có

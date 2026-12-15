@@ -143,6 +143,14 @@ def update_user(
     )
     db.add(log)
     db.commit()
+
+    if user_data.is_active is False and user.role == "student":
+        from app.services.vm_service import VMProvisionError, stop_scoped_student_vms
+
+        try:
+            stop_scoped_student_vms({user.username}, lab_ids=None)
+        except VMProvisionError as exc:
+            raise HTTPException(status_code=502, detail=f"Tài khoản đã bị vô hiệu hóa. {exc}") from exc
     
     return user
 

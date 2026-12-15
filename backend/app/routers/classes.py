@@ -134,35 +134,31 @@ def toggle_block_class(
     db.refresh(class_)
 
     stopped_count = 0
+    stop_error = None
     if new_blocked_state and stop_vms:
-        from app.services.vm_service import get_pve_client, control_student_vm, _is_vm_owned_by_student
-        class_students = [u.username for u in class_.users if u.role == "student"]
-        proxmox = get_pve_client()
-        if proxmox and class_students:
-            try:
-                resources = proxmox.cluster.resources.get(type="vm")
-                for res in resources:
-                    vmid = int(res.get("vmid", -1))
-                    status_vm = res.get("status")
-                    vm_name = res.get("name", "")
-                    if status_vm == "running" and any(_is_vm_owned_by_student(vm_name, stu) for stu in class_students):
-                        try:
-                            control_student_vm(vmid, "stop")
-                            stopped_count += 1
-                        except Exception:
-                            pass
-            except Exception as err:
-                pass
+        from app.services.vm_service import VMProvisionError, stop_scoped_student_vms
+
+        try:
+            stopped_count = stop_scoped_student_vms(
+                {user.username for user in class_.users if user.role == "student"},
+                lab_ids={lab.id for lab in class_.labs},
+            )
+        except VMProvisionError as exc:
+            stop_error = exc
 
     action_name = "BLOCK_CLASS" if new_blocked_state else "UNBLOCK_CLASS"
+    vm_result = str(stop_error) if stop_error else f"Stopped VMs: {stopped_count}"
     log = AuditLog(
         user_id=current_user.id,
         action=action_name,
-        target=f"{action_name} for class {class_.name} (Stopped VMs: {stopped_count})",
+        target=f"{action_name} for class {class_.name} ({vm_result})",
         ip_address=get_client_ip(request)
     )
     db.add(log)
     db.commit()
+
+    if stop_error is not None:
+        raise HTTPException(status_code=502, detail=f"Lớp đã bị chặn. {stop_error}") from stop_error
 
     return {
         "success": True,
@@ -375,6 +371,14 @@ def remove_student_from_class(
     if student in class_.users:
         class_.users.remove(student)
         db.commit()
+
+    from app.services.vm_service import VMProvisionError, stop_scoped_student_vms
+
+    try:
+        # Retrying after a failed stop must also work after membership was removed.
+        stop_scoped_student_vms({student.username}, lab_ids={lab.id for lab in class_.labs})
+    except VMProvisionError as exc:
+        raise HTTPException(status_code=502, detail=f"Sinh viên đã bị gỡ khỏi lớp. {exc}") from exc
         
     return {"message": "Student removed from class successfully"}
 

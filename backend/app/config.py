@@ -81,6 +81,7 @@ class Settings:
             )
         self.UPLOAD_DIR = _required_env("UPLOAD_DIR")
         self.MAX_FILE_SIZE_MB = _required_int("MAX_FILE_SIZE_MB", minimum=1)
+        self.ARCHIVE_LIMIT_ENTRIES = _required_int("ARCHIVE_LIMIT_ENTRIES", minimum=1)
         self.ALLOWED_EXTENSIONS = {
             item.lower().lstrip(".") for item in _required_csv("ALLOWED_EXTENSIONS")
         }
@@ -104,6 +105,7 @@ class Settings:
         self.PVE_SSH_HOST = os.getenv("PVE_SSH_HOST", self.PVE_API_HOST)
         self.PVE_SSH_USER = os.getenv("PVE_SSH_USER", "root")
         self.PVE_SSH_KEY = os.getenv("PVE_SSH_KEY", "/root/.ssh/id_pve_sync")
+        self.PVE_SSH_KNOWN_HOSTS = os.getenv("PVE_SSH_KNOWN_HOSTS", "/root/.ssh/known_hosts")
         self.PVE_TOOLS_DIR = os.getenv("PVE_TOOLS_DIR", "/var/lib/vz/template/iso/tools-content")
         self.PVE_ISO_PATH = os.getenv("PVE_ISO_PATH", "/var/lib/vz/template/iso/tools-1001.iso")
 

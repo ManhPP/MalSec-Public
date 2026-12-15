@@ -4,6 +4,7 @@ import uuid
 import zipfile
 import hashlib
 from io import BytesIO
+from tempfile import TemporaryDirectory
 from fastapi import UploadFile, HTTPException
 from PIL import Image
 from app.config import settings
@@ -71,9 +72,18 @@ class FileService:
 
         try:
             with zipfile.ZipFile(filepath) as zf:
+                entries = zf.infolist()
+                entry_limit = settings.ARCHIVE_LIMIT_ENTRIES
+                if len(entries) > entry_limit:
+                    logger.warning(f"[FILE_REJECTED] ZIP entries={len(entries)} limit={entry_limit}")
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Tệp ZIP vượt giới hạn {entry_limit} mục.",
+                    )
+
                 # Kiểm tra xem có bị mã hóa (password protected) hay không
                 # Bằng cách xem info của các file bên trong
-                is_encrypted = any(zinfo.flag_bits & 0x1 for zinfo in zf.infolist())
+                is_encrypted = any(entry.flag_bits & 0x1 for entry in entries)
                 
                 if is_encrypted:
                     try:
@@ -93,10 +103,12 @@ class FileService:
                 
                 scan_results["scanned"] = True
                 # Đọc danh sách file và thực hiện quét
-                for filename in zf.namelist():
+                for entry in entries:
                     # Tránh thư mục trống
-                    if filename.endswith('/'):
+                    if entry.is_dir():
                         continue
+
+                    filename = entry.filename
                     
                     scan_results["extracted_files"].append(filename)
                     
@@ -108,9 +120,9 @@ class FileService:
                         scan_results["threats_found"].append(
                             f"Phát hiện file thực thi độc hại nằm trong zip: {filename}"
                         )
+        except HTTPException:
+            raise
         except Exception as e:
-            if isinstance(e, HTTPException):
-                raise e
             raise HTTPException(
                 status_code=400,
                 detail=f"Lỗi khi xử lý giải nén quét file zip báo cáo: {str(e)}"
@@ -220,56 +232,46 @@ class FileService:
         
         # Sinh tên file ngẫu nhiên an toàn để tránh bị ghi đè hoặc tấn công Path Traversal
         safe_filename = f"{uuid.uuid4().hex}.{ext}"
-        filepath = os.path.join(settings.UPLOAD_DIR, safe_filename)
-        
-        hasher = hashlib.sha256()
-        file_size = 0
+        final_path = os.path.join(settings.UPLOAD_DIR, safe_filename)
 
-        if is_image and ext in {'png', 'jpg', 'jpeg'}:
-            # Làm sạch ảnh trước khi lưu
-            cleaned_bytes = FileService.sanitize_image(upload_file)
-            hasher.update(cleaned_bytes)
-            file_size = len(cleaned_bytes)
-            with open(filepath, "wb") as f:
-                f.write(cleaned_bytes)
-        else:
-            # Lưu file thông thường
-            content = upload_file.file.read()
-            hasher.update(content)
+        with TemporaryDirectory(dir=settings.UPLOAD_DIR) as temp_dir:
+            filepath = os.path.join(temp_dir, safe_filename)
+            if is_image and ext in {'png', 'jpg', 'jpeg'}:
+                content = FileService.sanitize_image(upload_file)
+            else:
+                content = upload_file.file.read()
+
             file_size = len(content)
+            sha256_hash = hashlib.sha256(content).hexdigest()
             with open(filepath, "wb") as f:
                 f.write(content)
-        
-        sha256_hash = hasher.hexdigest()
 
-        # Quét bảo mật tự động dựa trên loại tệp
-        scan_details = None
-        if ext == 'zip':
-            scan_details = FileService.process_and_scan_zip(filepath)
-        elif ext == 'pdf':
-            scan_details = FileService.process_and_scan_pdf(filepath)
-        elif ext == 'docx':
-            scan_details = FileService.process_and_scan_docx(filepath)
+            # Quét bảo mật tự động dựa trên loại tệp
+            scan_details = None
+            if ext == 'zip':
+                scan_details = FileService.process_and_scan_zip(filepath)
+            elif ext == 'pdf':
+                scan_details = FileService.process_and_scan_pdf(filepath)
+            elif ext == 'docx':
+                scan_details = FileService.process_and_scan_docx(filepath)
 
-        if scan_details and scan_details.get("status") == "infected":
-            # Xóa file ngay lập tức nếu phát hiện nguy cơ độc hại
-            try:
-                os.remove(filepath)
-            except Exception:
-                pass
-            logger.warning(
-                f"[FILE_REJECTED] Filename: '{upload_file.filename}' | SHA256: {sha256_hash} | "
-                f"Reason: Security threat detected: {', '.join(scan_details['threats_found'])}"
-            )
-            raise HTTPException(
-                status_code=400,
-                detail=f"Từ chối tải lên! Phát hiện nguy cơ bảo mật trong tệp tin: {', '.join(scan_details['threats_found'])}"
-            )
-                
+            if scan_details and scan_details.get("status") == "infected":
+                threats = ', '.join(scan_details['threats_found'])
+                logger.warning(
+                    f"[FILE_REJECTED] Filename: '{upload_file.filename}' | SHA256: {sha256_hash} | "
+                    f"Reason: Security threat detected: {threats}"
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Từ chối tải lên! Phát hiện nguy cơ bảo mật trong tệp tin: {threats}"
+                )
+
+            os.replace(filepath, final_path)
+
         return {
             "original_filename": upload_file.filename,
             "saved_filename": safe_filename,
-            "filepath": filepath,
+            "filepath": final_path,
             "ext": ext,
             "size_bytes": file_size,
             "sha256": sha256_hash,

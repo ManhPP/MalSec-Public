@@ -66,6 +66,9 @@ class UserUpdate(BaseModel):
         if password is not None:
             validate_password(password)
         return password
+    
+class VmToolApproval(BaseModel):
+    sha256: str = Field(pattern=r"^[A-Fa-f0-9]{64}$")
 
 class UserOut(UserBase):
     id: int
