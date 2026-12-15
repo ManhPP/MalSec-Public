@@ -32,14 +32,8 @@ export async function bootstrapGuacamole(url, signal, issuedAuth) {
     body: new URLSearchParams({ token: issuedAuth.authToken })
   })
   if (!response.ok) throw new Error(`Guacamole authentication failed (HTTP ${response.status}). Reload the VM session to retry.`)
-  const auth = await response.json()
-  if (!auth.authToken) throw new Error('Guacamole returned an invalid authentication result')
-  if (!signal.aborted) {
-    // Native Guacamole 1.5.x localStorageService stores AuthenticationResult
-    // directly at GUAC_AUTH. Do not clear unrelated storage or revoke tokens
-    // still used by an already open external window.
-    window.localStorage.setItem('GUAC_AUTH', JSON.stringify(auth))
-  }
+  // The HttpOnly cookie lets each Guacamole frame authenticate independently.
+  // Do not persist the authentication result in browser storage.
 }
 
 export function mirrorGuacamole(frame, canvas, url) {

@@ -116,8 +116,46 @@ Open `.env` and fill in:
 ### 4. Launch Services
 Start the main LMS application:
 ```bash
-docker compose up -d --build
+docker compose -f docker-compose.local.yml up -d --build
 ```
+
+Production uses digest-pinned images in `docker-compose.yml`. Copy
+`release.example.json` to a release manifest stored outside the checkout and fill
+in the approved commit and full image references (including SHA-256 digests).
+The example deliberately contains no approved release. From a clean checkout of
+that commit, validate and deploy with:
+
+```bash
+python scripts/deploy.py --release /path/to/approved-release.json --env-file .env --check-only
+python scripts/deploy.py --release /path/to/approved-release.json --env-file .env
+```
+
+The script rejects different requested images (`--image backend=REFERENCE`) before
+deployment, compares the resolved Compose images with the manifest, and checks
+the running container image IDs afterward. Validation failures return a nonzero
+exit code. It does not sign or approve artifacts: the manifest must come from
+the trusted release approval process. Do not use the local build Compose file
+as the production release gate.
+
+### Build dependencies and proxy trust
+
+Frontend builds use `npm ci --ignore-scripts` with `package-lock.json`; backend
+builds require pinned versions and hashes from `backend/requirements.txt` and
+install wheels only. Edit direct Python dependencies in `requirements.in`, then
+regenerate the lock with Python 3.11 and `pip-compile --generate-hashes
+--no-strip-extras requirements.in`. Review the lock before building. Build
+contexts exclude local dependencies, uploads and environment files. Registry
+allowlists and build-job secret permissions still depend on the deployment
+environment; these changes do not establish those policies.
+
+Set `TRUSTED_PROXY_IPS` to the actual Nginx peer IPs/CIDRs seen by the backend.
+An empty value ignores forwarded client IPs. Only those peers may supply
+`X-Real-IP`; Uvicorn proxy-header handling is disabled so it cannot rewrite the
+peer before this check. Keep backend ports private, and do not trust a shared
+Docker network. If Nginx itself is behind a proxy, configure
+`NGINX_REAL_IP_FROM` for that proxy only. Nginx overwrites `X-Real-IP` with its
+verified client address. Production proxy addresses must be supplied by the
+operator; no production range is assumed here.
 
 Access the application in your browser:
 - **LMS Web Application**: `http://localhost:80` (or your configured domain)
@@ -136,6 +174,13 @@ the LMS session immediately. The backend cleanup invalidates the Guacamole token
 to close existing tunnels, because `auth_request` only checks a new request or
 WebSocket handshake. If upstream cleanup fails, it retries and does not grant a
 replacement lease until the old session has been invalidated.
+
+Guacamole authentication is resumed through the HttpOnly `malsec_guac` cookie.
+The Nginx-served storage adapter prevents Guacamole 1.5.5 from persisting
+`GUAC_AUTH` in localStorage. Each frame obtains its authentication result through
+the cookie and keeps it in memory while running. This protects persisted browser
+storage; Guacamole still needs its token in JavaScript memory for its native
+client protocol. Desktop traffic continues directly through Nginx to Guacamole.
 
 `/guacamole/api/tokens` only confirms a token already issued by the backend and
 sets an HttpOnly cookie scoped to `/guacamole/`. The cookie lets Nginx authorize

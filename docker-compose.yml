@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:${DB_IMAGE_DIGEST:?DB_IMAGE_DIGEST is required}
     container_name: malsec-db
     restart: always
     environment:
@@ -24,7 +24,7 @@ services:
       - malsec-network
 
   backend:
-    image: chiennc4805/malsec-backend:1.0.2
+    image: chiennc4805/malsec-backend@sha256:${BACKEND_IMAGE_DIGEST:?BACKEND_IMAGE_DIGEST is required}
     container_name: malsec-backend
     restart: always
     command:
@@ -43,6 +43,7 @@ services:
       JWT_ALGORITHM: "${JWT_ALGORITHM:?JWT_ALGORITHM is required}"
       ACCESS_TOKEN_EXPIRE_MINUTES: "${ACCESS_TOKEN_EXPIRE_MINUTES:?ACCESS_TOKEN_EXPIRE_MINUTES is required}"
       AUTH_COOKIE_SECURE: "${AUTH_COOKIE_SECURE:-true}"
+      TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:-}"
       INITIAL_ADMIN_USERNAME: "${INITIAL_ADMIN_USERNAME:?INITIAL_ADMIN_USERNAME is required}"
       INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:?INITIAL_ADMIN_PASSWORD is required}"
       INITIAL_ADMIN_EMAIL: "${INITIAL_ADMIN_EMAIL:?INITIAL_ADMIN_EMAIL is required}"
@@ -51,6 +52,7 @@ services:
       CORS_ORIGINS: "${CORS_ORIGINS:?CORS_ORIGINS is required}"
       UPLOAD_DIR: "${UPLOAD_DIR:?UPLOAD_DIR is required}"
       MAX_FILE_SIZE_MB: "${MAX_FILE_SIZE_MB:?MAX_FILE_SIZE_MB is required}"
+      ARCHIVE_LIMIT_ENTRIES: "${ARCHIVE_LIMIT_ENTRIES:?ARCHIVE_LIMIT_ENTRIES is required}"
       ALLOWED_EXTENSIONS: "${ALLOWED_EXTENSIONS:?ALLOWED_EXTENSIONS is required}"
       MALWARE_ZIP_PASSWORD: "${MALWARE_ZIP_PASSWORD:?MALWARE_ZIP_PASSWORD is required}"
       PVE_API_HOST: "${PVE_API_HOST:?PVE_API_HOST is required}"
@@ -62,6 +64,7 @@ services:
       PVE_SSH_HOST: "${PVE_SSH_HOST:?PVE_SSH_HOST is required}"
       PVE_SSH_USER: "${PVE_SSH_USER:?PVE_SSH_USER is required}"
       PVE_SSH_KEY: "${PVE_SSH_KEY:?PVE_SSH_KEY is required}"
+      PVE_SSH_KNOWN_HOSTS: "${PVE_SSH_KNOWN_HOSTS:-/root/.ssh/known_hosts}"
       TEMPLATE_VMID_MIN: "${TEMPLATE_VMID_MIN:?TEMPLATE_VMID_MIN is required}"
       TEMPLATE_VMID_MAX: "${TEMPLATE_VMID_MAX:?TEMPLATE_VMID_MAX is required}"
       STUDENT_VMID_MIN: "${STUDENT_VMID_MIN:?STUDENT_VMID_MIN is required}"
@@ -101,7 +104,7 @@ services:
       - malsec-network
 
   frontend:
-    image: chiennc4805/malsec-frontend:1.0.3
+    image: chiennc4805/malsec-frontend@sha256:${FRONTEND_IMAGE_DIGEST:?FRONTEND_IMAGE_DIGEST is required}
     container_name: malsec-frontend
     restart: always
     environment:
@@ -128,14 +131,14 @@ services:
       - malsec-network
 
   guacd:
-    image: guacamole/guacd:1.5.5
+    image: guacamole/guacd:1.5.5@sha256:${GUACD_IMAGE_DIGEST:?GUACD_IMAGE_DIGEST is required}
     container_name: malsec-guacd
     restart: always
     networks:
       - malsec-network
 
   guacamole:
-    image: guacamole/guacamole:1.5.5
+    image: guacamole/guacamole:1.5.5@sha256:${GUACAMOLE_IMAGE_DIGEST:?GUACAMOLE_IMAGE_DIGEST is required}
     container_name: malsec-guacamole
     restart: always
     environment:

@@ -4,12 +4,49 @@ import uuid
 import zipfile
 import hashlib
 from io import BytesIO
+from tempfile import TemporaryDirectory
 from fastapi import UploadFile, HTTPException
 from PIL import Image
 from app.config import settings
 from app.logging_config import logger
 
 class FileService:
+    @staticmethod
+    def resolve_upload_path(path: str) -> str:
+        """Chỉ cho phép đường dẫn thực nằm bên trong thư mục uploads."""
+        try:
+            root = os.path.realpath(settings.UPLOAD_DIR)
+            resolved = os.path.realpath(path)
+            if not path or resolved == root or os.path.commonpath([root, resolved]) != root:
+                raise ValueError("Outside upload directory")
+        except (TypeError, ValueError, OSError):
+            raise HTTPException(status_code=403, detail="Truy cập bị từ chối: Đường dẫn không hợp lệ")
+        return resolved
+
+    @staticmethod
+    def validate_lab_attachments(attachments, user, existing=None) -> list:
+        """Tệp mới phải do người gọi upload; giữ liên kết cũ của chính bài lab."""
+        existing_paths = set()
+        for attachment in existing or []:
+            if not isinstance(attachment, dict):
+                continue
+            try:
+                existing_paths.add(FileService.resolve_upload_path(attachment.get("filepath")))
+            except HTTPException:
+                continue
+        owner_dir = FileService.resolve_upload_path(os.path.join(settings.UPLOAD_DIR, "lab_attachments", f"user_{user.id}"))
+        result = []
+        for attachment in attachments or []:
+            if not isinstance(attachment, dict):
+                raise HTTPException(status_code=400, detail="Thông tin tệp đính kèm không hợp lệ")
+            path = FileService.resolve_upload_path(attachment.get("filepath"))
+            if not os.path.isfile(path):
+                raise HTTPException(status_code=404, detail="Tệp đính kèm không tồn tại")
+            if user.role != "admin" and path not in existing_paths and os.path.commonpath([owner_dir, path]) != owner_dir:
+                raise HTTPException(status_code=403, detail="Bạn không có quyền sử dụng tệp đính kèm này")
+            result.append(dict(attachment, filepath=path, filename=os.path.basename(path)))
+        return result
+
     @staticmethod
     def validate_file_extension(filename: str):
         """Kiểm tra xem phần mở rộng file có hợp lệ hay không"""
@@ -72,9 +109,18 @@ class FileService:
 
         try:
             with zipfile.ZipFile(filepath) as zf:
+                entries = zf.infolist()
+                entry_limit = settings.ARCHIVE_LIMIT_ENTRIES
+                if len(entries) > entry_limit:
+                    logger.warning(f"[FILE_REJECTED] ZIP entries={len(entries)} limit={entry_limit}")
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Tệp ZIP vượt giới hạn {entry_limit} mục.",
+                    )
+
                 # Kiểm tra xem có bị mã hóa (password protected) hay không
                 # Bằng cách xem info của các file bên trong
-                is_encrypted = any(zinfo.flag_bits & 0x1 for zinfo in zf.infolist())
+                is_encrypted = any(entry.flag_bits & 0x1 for entry in entries)
                 
                 if is_encrypted:
                     try:
@@ -94,10 +140,12 @@ class FileService:
                 
                 scan_results["scanned"] = True
                 # Đọc danh sách file và thực hiện quét
-                for filename in zf.namelist():
+                for entry in entries:
                     # Tránh thư mục trống
-                    if filename.endswith('/'):
+                    if entry.is_dir():
                         continue
+
+                    filename = entry.filename
                     
                     scan_results["extracted_files"].append(filename)
                     
@@ -164,7 +212,7 @@ class FileService:
         except Exception as e:
             logger.error(f"Error scanning PDF structure: {str(e)}")
             scan_results["status"] = "infected"
-            scan_results["threats_found"].append(f"Lỗi kiểm tra tính hợp lệ của tệp PDF: {str(e)}")
+            scan_results["threats_found"].append("Không thể kiểm tra tính hợp lệ của tệp PDF")
 
         return scan_results
 
@@ -208,70 +256,62 @@ class FileService:
         except Exception as e:
             logger.error(f"Error scanning DOCX structure: {str(e)}")
             scan_results["status"] = "infected"
-            scan_results["threats_found"].append(f"Lỗi phân tích tệp DOCX: {str(e)}")
+            scan_results["threats_found"].append("Không thể phân tích tệp DOCX")
 
         return scan_results
 
     @staticmethod
-    def save_uploaded_file(upload_file: UploadFile, is_image: bool = False) -> dict:
+    def save_uploaded_file(upload_file: UploadFile, is_image: bool = False, subdirectory: str = "") -> dict:
         """Lưu trữ file tải lên vào đĩa sau khi đã được thẩm định an toàn"""
         ext = FileService.validate_file_extension(upload_file.filename)
         
         # Đảm bảo thư mục lưu trữ tồn tại
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        upload_dir = (FileService.resolve_upload_path(os.path.join(settings.UPLOAD_DIR, subdirectory))
+                      if subdirectory else os.path.realpath(settings.UPLOAD_DIR))
+        os.makedirs(upload_dir, exist_ok=True)
         
         # Sinh tên file ngẫu nhiên an toàn để tránh bị ghi đè hoặc tấn công Path Traversal
         safe_filename = f"{uuid.uuid4().hex}.{ext}"
-        filepath = os.path.join(settings.UPLOAD_DIR, safe_filename)
-        
-        hasher = hashlib.sha256()
-        file_size = 0
+        final_path = FileService.resolve_upload_path(os.path.join(upload_dir, safe_filename))
 
-        if is_image and ext in {'png', 'jpg', 'jpeg'}:
-            # Làm sạch ảnh trước khi lưu
-            cleaned_bytes = FileService.sanitize_image(upload_file)
-            hasher.update(cleaned_bytes)
-            file_size = len(cleaned_bytes)
-            with open(filepath, "wb") as f:
-                f.write(cleaned_bytes)
-        else:
-            # Lưu file thông thường
-            content = upload_file.file.read()
-            hasher.update(content)
+        with TemporaryDirectory(dir=upload_dir) as temp_dir:
+            filepath = os.path.join(temp_dir, safe_filename)
+            if is_image and ext in {'png', 'jpg', 'jpeg'}:
+                content = FileService.sanitize_image(upload_file)
+            else:
+                content = upload_file.file.read()
+
             file_size = len(content)
+            sha256_hash = hashlib.sha256(content).hexdigest()
             with open(filepath, "wb") as f:
                 f.write(content)
-        
-        sha256_hash = hasher.hexdigest()
 
-        # Quét bảo mật tự động dựa trên loại tệp
-        scan_details = None
-        if ext == 'zip':
-            scan_details = FileService.process_and_scan_zip(filepath)
-        elif ext == 'pdf':
-            scan_details = FileService.process_and_scan_pdf(filepath)
-        elif ext == 'docx':
-            scan_details = FileService.process_and_scan_docx(filepath)
+            # Quét bảo mật tự động dựa trên loại tệp
+            scan_details = None
+            if ext == 'zip':
+                scan_details = FileService.process_and_scan_zip(filepath)
+            elif ext == 'pdf':
+                scan_details = FileService.process_and_scan_pdf(filepath)
+            elif ext == 'docx':
+                scan_details = FileService.process_and_scan_docx(filepath)
 
-        if scan_details and scan_details.get("status") == "infected":
-            # Xóa file ngay lập tức nếu phát hiện nguy cơ độc hại
-            try:
-                os.remove(filepath)
-            except Exception:
-                pass
-            logger.warning(
-                f"[FILE_REJECTED] Filename: '{upload_file.filename}' | SHA256: {sha256_hash} | "
-                f"Reason: Security threat detected: {', '.join(scan_details['threats_found'])}"
-            )
-            raise HTTPException(
-                status_code=400,
-                detail=f"Từ chối tải lên! Phát hiện nguy cơ bảo mật trong tệp tin: {', '.join(scan_details['threats_found'])}"
-            )
-                
+            if scan_details and scan_details.get("status") == "infected":
+                threats = ', '.join(scan_details['threats_found'])
+                logger.warning(
+                    f"[FILE_REJECTED] Filename: '{upload_file.filename}' | SHA256: {sha256_hash} | "
+                    f"Reason: Security threat detected: {threats}"
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Từ chối tải lên! Phát hiện nguy cơ bảo mật trong tệp tin: {threats}"
+                )
+
+            os.replace(filepath, final_path)
+
         return {
             "original_filename": upload_file.filename,
             "saved_filename": safe_filename,
-            "filepath": filepath,
+            "filepath": final_path,
             "ext": ext,
             "size_bytes": file_size,
             "sha256": sha256_hash,

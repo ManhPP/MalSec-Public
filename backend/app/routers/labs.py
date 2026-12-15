@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import zipfile
 import uuid
@@ -10,10 +11,11 @@ from app.database import get_db
 from app.config import settings
 from app.logging_config import logger
 from app.models import Lab, LabVM, User, UserSession, Class, AuditLog, VmToolFile, ExtensionRequest
-from app.request_utils import get_client_ip
+from app.request_utils import get_client_ip, current_request_id
 from app.schemas import LabOut, LabCreate, LabUpdate, LabClone, ExtensionRequestCreate, ExtensionRequestRespond, ExtensionRequestBatchRespond, ExtensionRequestOut, VMLeasePayload
 from app.security import require_lecturer, require_student, get_current_user, get_current_session, require_any_user
 from app.services.file_service import FileService
+from app.services.iso_tool_service import IsoToolService
 
 router = APIRouter(prefix="/labs", tags=["Labs"])
 
@@ -104,7 +106,17 @@ def get_lab_detail(
         ).first()
         if not belongs:
             raise HTTPException(status_code=403, detail="Bạn không thuộc lớp học phần chứa bài lab này")
+        if not lab.is_active:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
         return _filter_lab_attachments_for_user(lab, current_user)
+
+    if current_user.role == "lecturer":
+        belongs = db.query(Class).filter(
+            Class.id == lab.class_id,
+            Class.users.any(id=current_user.id)
+        ).first()
+        if not belongs:
+            raise HTTPException(status_code=403, detail="Bạn không quản lý lớp học phần chứa bài lab này")
             
     return lab
 
@@ -123,6 +135,12 @@ def _validate_lab_vm(configuration: LabVM, enabled: bool) -> None:
         raise HTTPException(status_code=422, detail="RDP/SSH yêu cầu tên đăng nhập máy ảo")
     if not configuration.vm_password:
         raise HTTPException(status_code=422, detail="Vui lòng nhập mật khẩu kết nối máy ảo")
+
+def _validate_lab_iso_selection(configuration: LabVM, user: User, db: Session) -> None:
+    IsoToolService.validate_iso_selection(
+        configuration.vm_drive_files or [], user.username, db=db, allow_all_private=user.role == "admin",
+    )
+
 
 def _validate_exam_submission_vms(definitions: List[LabVM], is_exam_mode: bool) -> None:
     selected = sum(bool(configuration.is_exam_submission_vm) for configuration in definitions)
@@ -175,13 +193,15 @@ def create_lab(
         definitions.append(configuration)
 
     _validate_exam_submission_vms(definitions, bool(lab_data.is_exam_mode))
+    for configuration in definitions:
+        _validate_lab_iso_selection(configuration, current_user, db)
 
     new_lab = Lab(
         title=lab_data.title,
         description=lab_data.description,
         grade_tag=lab_data.grade_tag.strip() if lab_data.grade_tag and lab_data.grade_tag.strip() else None,
         form_fields=lab_data.form_fields,
-        attachment_files=lab_data.attachment_files or [],
+        attachment_files=FileService.validate_lab_attachments(lab_data.attachment_files, current_user),
         deadline=lab_data.deadline,
         late_policy=lab_data.late_policy,
         individual_extensions=lab_data.individual_extensions,
@@ -202,8 +222,10 @@ def create_lab(
     for configuration in new_lab.vms:
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(new_lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    new_lab.id, configuration.id, configuration.vm_drive_files,
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Lab {new_lab.id}, "
                              f"VM configuration {configuration.id}: {e}")
@@ -268,12 +290,17 @@ def update_lab(
     iso_changed = []
     candidates = {}
     for definition_id, definition in definitions.items():
+        definition_changes = changes.get(definition_id, {})
         candidate = LabVM(**{
             key: getattr(definition, key) for key in
             ("template_vmid", "is_linked_clone", *editable_fields)})
-        for key, value in changes.get(definition_id, {}).items():
+        for key, value in definition_changes.items():
             setattr(candidate, key, value)
         _validate_lab_vm(candidate, bool(enabled))
+        if "vm_drive_files" in definition_changes or (
+            "vm_drive_mode" in definition_changes and candidate.vm_drive_mode == "custom"
+        ):
+            _validate_lab_iso_selection(candidate, current_user, db)
         if (candidate.vm_drive_mode, candidate.vm_drive_files) != (
                 definition.vm_drive_mode, definition.vm_drive_files):
             iso_changed.append(definition_id)
@@ -293,7 +320,8 @@ def update_lab(
     if lab_data.form_fields is not None:
         lab.form_fields = lab_data.form_fields
     if lab_data.attachment_files is not None:
-        lab.attachment_files = lab_data.attachment_files
+        lab.attachment_files = FileService.validate_lab_attachments(
+            lab_data.attachment_files, current_user, lab.attachment_files)
     if lab_data.deadline is not None:
         lab.deadline = lab_data.deadline
     if lab_data.late_policy is not None:
@@ -329,8 +357,10 @@ def update_lab(
         configuration = definitions[definition_id]
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    lab.id, configuration.id, configuration.vm_drive_files,
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
                 iso_name = IsoToolService.get_lab_iso_basename(lab.id, configuration.id)
                 IsoToolService.sync_to_running_vms(lab_id=lab.id, lab_vm_id=configuration.id, iso_name=iso_name)
             except Exception as e:
@@ -363,14 +393,19 @@ def delete_lab(
     try:
         delete_lab_groups(lab_id)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Không thể xoá group của bài lab: {exc}") from exc
+        logger.exception("delete_lab failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=502, detail="Không thể xóa máy ảo của bài lab. Vui lòng thử lại.") from exc
 
     # 1. Xóa an toàn các file vật lý đính kèm của bài lab này và các bài nộp thuộc lab này
     # CHỈ xóa file trên ổ đĩa nếu không còn bất kỳ bài lab hoặc bài nộp nào khác tham chiếu đến file đó (ví dụ trường hợp bài lab được clone)
     lab_attachments = lab.attachment_files or []
     for att in lab_attachments:
-        filepath = att.get("filepath")
-        if filepath and os.path.exists(filepath):
+        try:
+            filepath = FileService.resolve_upload_path(att.get("filepath"))
+        except HTTPException:
+            logger.warning("[DELETE_LAB] Skipped attachment outside uploads")
+            continue
+        if os.path.isfile(filepath):
             try:
                 # Kiểm tra xem có bài lab nào khác (chưa xóa) đang dùng chung file này không
                 other_labs_using = db.query(Lab).filter(Lab.id != lab_id).all()
@@ -387,8 +422,12 @@ def delete_lab(
     for sub in submissions:
         attachments = sub.file_attachments or []
         for att in attachments:
-            filepath = att.get("filepath")
-            if filepath and os.path.exists(filepath):
+            try:
+                filepath = FileService.resolve_upload_path(att.get("filepath"))
+            except HTTPException:
+                logger.warning("[DELETE_LAB] Skipped submission file outside uploads")
+                continue
+            if os.path.isfile(filepath):
                 try:
                     # Kiểm tra xem có bài nộp nào khác đang tham chiếu cùng file không
                     other_sub_using = db.query(Submission).filter(Submission.id != sub.id).all()
@@ -405,14 +444,14 @@ def delete_lab(
     try:
         lab_sub_dir = os.path.join(settings.UPLOAD_DIR, "submissions", f"lab_{lab_id}")
         if os.path.exists(lab_sub_dir):
-            shutil.rmtree(lab_sub_dir, ignore_errors=True)
+            shutil.rmtree(FileService.resolve_upload_path(lab_sub_dir), ignore_errors=True)
     except Exception as e:
         logger.warning(f"Error removing submissions folder for lab {lab_id}: {e}")
 
     try:
         lab_ws_dir = os.path.join(settings.UPLOAD_DIR, "exam_workspaces", f"lab_{lab_id}")
         if os.path.exists(lab_ws_dir):
-            shutil.rmtree(lab_ws_dir, ignore_errors=True)
+            shutil.rmtree(FileService.resolve_upload_path(lab_ws_dir), ignore_errors=True)
     except Exception as e:
         logger.warning(f"Error removing exam workspace folder for lab {lab_id}: {e}")
 
@@ -459,15 +498,20 @@ def clone_lab(
     if current_user.role == "lecturer" and current_user not in target_class.users:
         raise HTTPException(status_code=403, detail="Bạn không có quyền giao bài cho lớp học phần đích này")
 
+    for configuration in source_lab.vms:
+        _validate_lab_iso_selection(configuration, current_user, db)
+
     # Sao chép độc lập các tệp đính kèm sang bản ghi và file vật lý mới để tránh việc xóa một bài lab làm mất file của bài lab kia
     cloned_attachments = []
     if source_lab.attachment_files:
         for att in source_lab.attachment_files:
-            src_path = att.get("filepath")
-            if src_path and os.path.exists(src_path):
-                ext = att.get("filename", "").split('.')[-1] if '.' in att.get("filename", "") else "bin"
-                new_safe_filename = f"{uuid.uuid4().hex}.{ext}"
-                new_filepath = os.path.join(settings.UPLOAD_DIR, new_safe_filename)
+            src_path = FileService.resolve_upload_path(att.get("filepath"))
+            if os.path.isfile(src_path):
+                ext = os.path.splitext(src_path)[1]
+                if not re.fullmatch(r"\.[A-Za-z0-9]+", ext):
+                    ext = ""
+                new_safe_filename = f"{uuid.uuid4().hex}{ext}"
+                new_filepath = FileService.resolve_upload_path(os.path.join(settings.UPLOAD_DIR, new_safe_filename))
                 try:
                     shutil.copy2(src_path, new_filepath)
                     cloned_att = dict(att)
@@ -513,8 +557,10 @@ def clone_lab(
     for configuration in cloned_lab.vms:
         if configuration.vm_drive_mode == "custom" and configuration.vm_drive_files:
             try:
-                from app.services.iso_tool_service import IsoToolService
-                IsoToolService.build_lab_iso(cloned_lab.id, configuration.id, configuration.vm_drive_files)
+                IsoToolService.build_lab_iso(
+                    cloned_lab.id, configuration.id, configuration.vm_drive_files,
+                    db=db, username=current_user.username, allow_all_private=current_user.role == "admin",
+                )
                 logger.info(f"[LABS] Custom ISO built for Cloned Lab {cloned_lab.id}, configuration {configuration.id}")
             except Exception as e:
                 logger.error(f"[LABS] Failed to build custom lab ISO for Cloned Lab {cloned_lab.id}: {e}")
@@ -652,6 +698,24 @@ def get_lab_extension_requests(
         ExtensionRequest.lab_id == lab_id
     ).order_by(ExtensionRequest.created_at.desc()).all()
 
+def _validate_granted_deadline(lab: Lab, granted_deadline: Optional[datetime]) -> datetime:
+    """Hạn gia hạn, kể cả mặc định, phải ở tương lai và sau hạn gốc."""
+    from datetime import timezone
+    local_zone = timezone(timedelta(hours=7))
+    base_deadline = lab.deadline
+    if base_deadline.tzinfo is not None:
+        base_deadline = base_deadline.astimezone(local_zone).replace(tzinfo=None)
+    now = datetime.now()
+    if granted_deadline is None:
+        granted_deadline = max(now, base_deadline) + timedelta(days=1)
+    elif granted_deadline.tzinfo is not None:
+        granted_deadline = granted_deadline.astimezone(local_zone).replace(tzinfo=None)
+    if granted_deadline <= now:
+        raise HTTPException(status_code=400, detail="Hạn gia hạn phải là một thời điểm trong tương lai")
+    if granted_deadline <= base_deadline:
+        raise HTTPException(status_code=400, detail="Hạn gia hạn phải sau hạn nộp gốc của bài lab")
+    return granted_deadline
+
 @router.post("/extension-requests/{request_id}/respond", response_model=Dict[str, Any])
 def respond_extension_request(
     request_id: int,
@@ -678,17 +742,20 @@ def respond_extension_request(
     if not student:
         raise HTTPException(status_code=404, detail="Không tìm thấy sinh viên của yêu cầu này")
 
+    # Chỉ xử lý yêu cầu đang chờ duyệt; yêu cầu đã duyệt/từ chối không được xử lý lại
+    if ext_req.status != "pending":
+        raise HTTPException(status_code=400, detail="Yêu cầu gia hạn này đã được xử lý trước đó")
+
+    granted_deadline = None
+    if payload.status == "approved":
+        granted_deadline = _validate_granted_deadline(lab, payload.granted_deadline)
+
     ext_req.status = payload.status
     ext_req.response_note = payload.response_note
     ext_req.responded_at = datetime.now()
 
     if payload.status == "approved":
-        new_deadline = payload.granted_deadline
-        if not new_deadline:
-            # Mặc định gia hạn thêm 24 giờ nếu không cung cấp mốc giờ cụ thể
-            new_deadline = datetime.now() + timedelta(days=1)
-        elif new_deadline.tzinfo is not None:
-            new_deadline = new_deadline.replace(tzinfo=None)
+        new_deadline = granted_deadline
 
         ext_req.granted_deadline = new_deadline
         
@@ -735,6 +802,10 @@ def batch_respond_extension_requests(
         if not class_exists or current_user not in class_exists.users:
             raise HTTPException(status_code=403, detail="You do not manage the class containing this lab assignment")
 
+    validated_deadline = None
+    if payload.status == "approved":
+        validated_deadline = _validate_granted_deadline(lab, payload.granted_deadline)
+
     # Tìm các requests cần xử lý
     query = db.query(ExtensionRequest).options(joinedload(ExtensionRequest.student)).filter(
         ExtensionRequest.lab_id == lab_id,
@@ -752,13 +823,7 @@ def batch_respond_extension_requests(
         }
 
     now = datetime.now()
-    new_deadline = payload.granted_deadline
-    if payload.status == "approved":
-        if not new_deadline:
-            new_deadline = now + timedelta(days=1)
-        elif new_deadline.tzinfo is not None:
-            new_deadline = new_deadline.replace(tzinfo=None)
-
+    new_deadline = validated_deadline
     current_exts = dict(lab.individual_extensions or {})
     processed_usernames = []
 
@@ -812,12 +877,14 @@ def get_proxmox_templates(
 def get_available_vm_tool_files(
     current_user: User = Depends(require_lecturer)
 ):
-    """API Liệt kê danh sách các file trong kho công cụ ổ D: (bao gồm kho chung và các không gian riêng)"""
-    from app.services.iso_tool_service import IsoToolService
+    """Liệt kê nguồn công cụ ISO trong phạm vi người gọi được phép sử dụng."""
     try:
-        return IsoToolService.list_all_available_files()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return IsoToolService.list_available_files_for(
+            current_user.username, allow_all_private=current_user.role == "admin",
+        )
+    except Exception:
+        logger.exception("get_available_vm_tool_files failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể lấy danh sách tệp công cụ.")
 
 @router.post("/{lab_id}/vm-lease")
 def acquire_vm_lease(
@@ -883,7 +950,17 @@ def get_or_create_vm_session(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
-        
+
+    if current_user.role == "student":
+        belongs = db.query(Class).filter(
+            Class.id == lab.class_id,
+            Class.users.any(id=current_user.id),
+        ).first()
+        if not belongs:
+            raise HTTPException(status_code=403, detail="Bạn không thuộc lớp học phần chứa bài lab này")
+        if belongs.is_blocked:
+            raise HTTPException(status_code=403, detail="Lớp học phần chứa bài lab này đang bị chặn")
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="Bài lab này không yêu cầu máy ảo thực hành")
     definitions = sorted(lab.vms, key=lambda item: item.id)
@@ -912,7 +989,8 @@ def get_or_create_vm_session(
     except VMProvisionError as exc:
         from app.services.session_service import release_lease
         release_lease(db, current_user.id, current_session.id, lease_generation)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.exception("get_or_create_vm_session failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=502, detail="Không thể khởi tạo phiên máy ảo. Vui lòng thử lại.") from exc
     sessions = []
     for configuration, config, (ip_address, vmid) in zip(definitions, vm_configs, provisioned):
         print(f"[VM-SESSION] user={current_user.username} lab={lab_id} vmid={vmid} ip={ip_address} "
@@ -941,6 +1019,21 @@ def get_or_create_vm_session(
     result = {"status": "ready", "vms": sessions}
     return result
 
+def _require_student_lab_membership(db: Session, lab: Lab, current_user: User) -> None:
+    if current_user.role != "student":
+        return
+
+    belongs = db.query(Class).filter(
+        Class.id == lab.class_id,
+        Class.users.any(id=current_user.id),
+    ).first()
+    if belongs is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Bạn không thuộc lớp học phần chứa bài lab này",
+        )
+
+
 @router.post("/{lab_id}/vm-rollback")
 def rollback_vm_session(
     lab_id: int,
@@ -953,11 +1046,13 @@ def rollback_vm_session(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     configuration = next((item for item in lab.vms if item.id == lab_vm_id), None)
     if configuration is None:
         raise HTTPException(status_code=404, detail="Cấu hình máy không thuộc bài lab")
 
-    from app.services.vm_service import VMProvisionError, rollback_student_vm
+    from app.services.vm_service import VMProvisionError, WorkspaceArchiveMismatch, rollback_student_vm
     try:
         success = rollback_student_vm(
             student_username=current_user.username,
@@ -965,8 +1060,12 @@ def rollback_vm_session(
             lab_vm_id=lab_vm_id,
             is_exam_mode=bool(lab.is_exam_mode and configuration.is_exam_submission_vm),
         )
+    except WorkspaceArchiveMismatch as exc:
+        logger.exception("rollback_vm_session failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=409, detail="Dữ liệu Workspace không khớp cấu hình máy ảo. Vui lòng thử lại.") from exc
     except VMProvisionError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.exception("rollback_vm_session failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=502, detail="Không thể khôi phục máy ảo. Vui lòng thử lại.") from exc
     return {"message": "Đã gửi yêu cầu khôi phục máy ảo về bản sạch thành công", "success": success}
 
 @router.post("/{lab_id}/vm-screenshot")
@@ -985,6 +1084,8 @@ def take_vm_screenshot(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="Bài lab này không kích hoạt máy ảo")
 
@@ -1000,7 +1101,8 @@ def take_vm_screenshot(
     try:
         resources = proxmox.cluster.resources.get(type="vm")
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Lỗi kiểm tra máy ảo Proxmox: {str(exc)}")
+        logger.exception("take_vm_screenshot failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=502, detail="Không thể chụp ảnh màn hình máy ảo. Vui lòng thử lại.")
 
     existing_vm = _find_student_vm(resources, current_user.username, lab.id, lab_vm_id)
     if not existing_vm or existing_vm.get("status") != "running":
@@ -1013,7 +1115,8 @@ def take_vm_screenshot(
         result = save_vm_screenshot_to_desktop(vmid=vmid, is_windows=is_windows)
         return result
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.exception("take_vm_screenshot failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể chụp ảnh màn hình máy ảo. Vui lòng thử lại.")
 
 @router.post("/{lab_id}/vm-exam-submit")
 def submit_exam_from_vm(
@@ -1032,6 +1135,8 @@ def submit_exam_from_vm(
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
+    _require_student_lab_membership(db, lab, current_user)
+
     if not lab.enable_vm:
         raise HTTPException(status_code=400, detail="This lab does not have a virtual machine enabled")
 
@@ -1043,158 +1148,124 @@ def submit_exam_from_vm(
     lab_vm_id = submission_vms[0].id
 
     from app.services.vm_service import get_pve_client, _find_student_vm, backup_vm_workspace
-    from app.models import Submission, AuditLog
-    import shutil
+    from app.models import Submission
+    from app.routers.submissions import _get_student_lab_deadline
+
+    submission = db.query(Submission).filter(
+        Submission.lab_id == lab.id, Submission.student_id == current_user.id
+    ).first()
+    if submission and submission.status == "graded":
+        raise HTTPException(status_code=400, detail="Bài làm đã được chấm điểm, chưa được phép nộp lại")
+    if datetime.now() > _get_student_lab_deadline(lab, current_user.username):
+        raise HTTPException(status_code=400, detail="Bài lab/bài thi đã hết hạn nộp")
 
     proxmox = get_pve_client()
     if not proxmox:
         raise HTTPException(status_code=503, detail="Cannot connect to Proxmox VE hypervisor")
-
     try:
         resources = proxmox.cluster.resources.get(type="vm")
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed checking Proxmox virtual machines: {str(exc)}")
-
+    except Exception:
+        logger.exception("[EXAM_SUBMIT] Failed checking Proxmox virtual machines")
+        raise HTTPException(status_code=502, detail="Không thể kiểm tra máy ảo phục vụ nộp bài")
     existing_vm = _find_student_vm(resources, current_user.username, lab.id, lab_vm_id)
     if not existing_vm or existing_vm.get("status") != "running":
-        raise HTTPException(
-            status_code=400,
-            detail="Your virtual machine is not running or is powered off. Please launch your VM before submitting."
-        )
+        raise HTTPException(status_code=400, detail="Your virtual machine is not running or is powered off. Please launch your VM before submitting.")
+    try:
+        backup_file = backup_vm_workspace(int(existing_vm["vmid"]), current_user.username, lab.id)
+    except Exception:
+        logger.exception("[EXAM_SUBMIT] Failed collecting Workspace")
+        raise HTTPException(status_code=502, detail="Không thể thu thập Workspace để nộp bài")
+    if not backup_file or not os.path.isfile(backup_file):
+        raise HTTPException(status_code=400, detail="Exam_Workspace trống. Vui lòng lưu báo cáo và tài liệu trước khi nộp bài.")
+    backup_file = FileService.resolve_upload_path(backup_file)
 
-    vmid = int(existing_vm["vmid"])
-    backup_file = backup_vm_workspace(vmid, current_user.username, lab.id)
-    if not backup_file or not os.path.exists(backup_file):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "The 'Exam_Workspace' folder on your VM Desktop is empty! "
-                "Please save your Word report (.docx) and practical analysis files into Exam_Workspace before submitting."
-            )
-        )
+    # Backup có thể kéo dài: đọc lại điều kiện trước khi sửa bài và tạo tệp nộp mới.
+    db.refresh(lab)
+    submission = db.query(Submission).filter(
+        Submission.lab_id == lab.id, Submission.student_id == current_user.id
+    ).populate_existing().with_for_update().first()
+    if submission and submission.status == "graded":
+        raise HTTPException(status_code=400, detail="Bài làm đã được chấm điểm, chưa được phép nộp lại")
+    if not lab.is_active or datetime.now() > _get_student_lab_deadline(lab, current_user.username):
+        raise HTTPException(status_code=400, detail="Bài lab/bài thi đã đóng hoặc hết hạn nộp")
 
-    # Đưa file vào thư mục uploads chính thức của Submissions
-    sub_dir = os.path.join(settings.UPLOAD_DIR, "submissions", f"lab_{lab.id}")
+    sub_dir = FileService.resolve_upload_path(os.path.join(settings.UPLOAD_DIR, "submissions", f"lab_{lab.id}"))
     os.makedirs(sub_dir, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    official_filename = f"Exam_Submission_{current_user.username}_{ts}.zip"
-    official_filepath = os.path.join(sub_dir, official_filename)
-    shutil.copy2(backup_file, official_filepath)
-
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    safe_username = re.sub(r'[^A-Za-z0-9_-]', '_', current_user.username)
+    official_filename = f"Exam_Submission_{safe_username}_{ts}.zip"
+    official_filepath = FileService.resolve_upload_path(os.path.join(sub_dir, official_filename))
+    created_files = []
     new_attachments = []
     docx_found = None
-
-    # Tự động trích xuất file Word .docx nếu sinh viên có để trong workspace
     try:
-        import zipfile
-        with zipfile.ZipFile(backup_file, 'r') as zf:
-            docx_candidates = [f for f in zf.namelist() if f.lower().endswith('.docx') and not os.path.basename(f).startswith('~$')]
-            if docx_candidates:
-                target_docx = docx_candidates[0]
-                docx_name = os.path.basename(target_docx)
-                extracted_docx_name = f"Report_{current_user.username}_{ts}_{docx_name}"
-                extracted_docx_path = os.path.join(sub_dir, extracted_docx_name)
-                with zf.open(target_docx) as source, open(extracted_docx_path, "wb") as target:
-                    shutil.copyfileobj(source, target)
+        created_files.append(official_filepath)
+        shutil.copy2(backup_file, official_filepath)
+        try:
+            with zipfile.ZipFile(backup_file, 'r') as zf:
+                docx_candidates = [f for f in zf.namelist() if f.lower().endswith('.docx') and not f.replace("\\", "/").rsplit("/", 1)[-1].startswith('~$')]
+                if docx_candidates:
+                    target_docx = docx_candidates[0]
+                    docx_name = target_docx.replace("\\", "/").rsplit("/", 1)[-1]
+                    extracted_docx_name = f"Report_{safe_username}_{ts}_{docx_name}"
+                    extracted_docx_path = FileService.resolve_upload_path(os.path.join(sub_dir, extracted_docx_name))
+                    created_files.append(extracted_docx_path)
+                    with zf.open(target_docx) as source, open(extracted_docx_path, "wb") as target:
+                        shutil.copyfileobj(source, target)
+                    docx_found = {
+                        "field_id": "exam_report_docx", "original_filename": docx_name,
+                        "saved_filename": extracted_docx_name, "filepath": extracted_docx_path,
+                        "uploaded_at": datetime.now().isoformat()
+                    }
+                    new_attachments.append(docx_found)
+        except (zipfile.BadZipFile, RuntimeError):
+            logger.exception("[EXAM_SUBMIT] Failed extracting DOCX from Workspace")
+            raise HTTPException(status_code=400, detail="Không thể đọc báo cáo từ Workspace")
 
-                docx_found = {
-                    "field_id": "exam_report_docx",
-                    "original_filename": docx_name,
-                    "saved_filename": extracted_docx_name,
-                    "filepath": extracted_docx_path,
-                    "uploaded_at": datetime.now().isoformat()
-                }
-                new_attachments.append(docx_found)
-    except Exception as zerr:
-        logger.warning(f"[EXAM_SUBMIT] Failed extracting docx from zip: {zerr}")
-
-    # File zip toàn bộ workspace
-    new_attachments.append({
-        "field_id": "exam_workspace",
-        "original_filename": official_filename,
-        "saved_filename": official_filename,
-        "filepath": official_filepath,
-        "uploaded_at": datetime.now().isoformat()
-    })
-
-    now = datetime.now()
-    submission = db.query(Submission).filter(
-        Submission.lab_id == lab.id,
-        Submission.student_id == current_user.id
-    ).first()
-
-    report_desc = f"Word Report: {docx_found['original_filename']}" if docx_found else "Submitted directly from VM Exam Workspace"
-
-    if not submission:
-        submission = Submission(
-            lab_id=lab.id,
-            student_id=current_user.id,
-            answers={"exam_workspace": report_desc},
-            file_attachments=new_attachments,
-            status="submitted",
-            submitted_at=now
-        )
-        db.add(submission)
-    else:
-        current_attachments = list(submission.file_attachments or [])
-        merged_attachments = new_attachments + [a for a in current_attachments if a.get("field_id") not in ("exam_report_docx", "exam_workspace")]
-        submission.file_attachments = merged_attachments
-        current_answers = dict(submission.answers or {})
+        new_attachments.append({
+            "field_id": "exam_workspace", "original_filename": official_filename,
+            "saved_filename": official_filename, "filepath": official_filepath,
+            "uploaded_at": datetime.now().isoformat()
+        })
+        db.refresh(lab)
+        now = datetime.now()
+        if not lab.is_active or now > _get_student_lab_deadline(lab, current_user.username):
+            raise HTTPException(status_code=400, detail="Bài lab/bài thi đã đóng hoặc hết hạn nộp")
+        report_desc = f"Word Report: {docx_found['original_filename']}" if docx_found else "Submitted directly from VM Exam Workspace"
+        if not submission:
+            submission = Submission(lab_id=lab.id, student_id=current_user.id, answers={}, file_attachments=[])
+            db.add(submission)
+        current_attachments = submission.file_attachments or []
+        submission.file_attachments = new_attachments + [a for a in current_attachments if a.get("field_id") not in ("exam_report_docx", "exam_workspace")]
+        current_answers = dict(submission.answers) if isinstance(submission.answers, dict) else {}
         current_answers["exam_workspace"] = report_desc
         submission.answers = current_answers
         submission.status = "submitted"
         submission.submitted_at = now
         submission.updated_at = now
-
-    # Tính phạt muộn nếu quá hạn
-    effective_deadline = lab.deadline
-    if effective_deadline and effective_deadline.tzinfo is not None:
-        effective_deadline = effective_deadline.replace(tzinfo=None)
-
-    individual_deadline_str = (lab.individual_extensions or {}).get(current_user.username)
-    if individual_deadline_str:
-        try:
-            cleaned_str = str(individual_deadline_str).strip()
-            if cleaned_str.endswith("Z") or "+00:00" in cleaned_str:
-                iso_clean = cleaned_str.replace("Z", "+00:00")
-                parsed_dt = datetime.fromisoformat(iso_clean)
-                vn_dt = parsed_dt + timedelta(hours=7)
-                effective_deadline = vn_dt.replace(tzinfo=None)
-            else:
-                parsed_dt = datetime.fromisoformat(cleaned_str)
-                if parsed_dt.tzinfo is not None:
-                    effective_deadline = parsed_dt.astimezone().replace(tzinfo=None)
-                else:
-                    effective_deadline = parsed_dt
-        except Exception:
-            pass
-
-    if now > effective_deadline:
-        raise HTTPException(
-            status_code=400,
-            detail="Bài lab/bài thi đã hết hạn nộp! Vui lòng gửi yêu cầu gia hạn tới giảng viên để được phép nộp bài."
-        )
-
-    db.commit()
+        db.commit()
+    except Exception:
+        db.rollback()
+        for path in created_files:
+            try:
+                os.remove(path)
+            except OSError:
+                logger.warning("[EXAM_SUBMIT] Could not remove rejected submission file", exc_info=True)
+        raise
     db.refresh(submission)
-
-    log = AuditLog(
-        user_id=current_user.id,
-        action="EXAM_SUBMIT",
+    db.add(AuditLog(
+        user_id=current_user.id, action="EXAM_SUBMIT",
         target=f"Submitted exam report from VM for lab '{lab.title}' (ID {lab.id})"
-    )
-    db.add(log)
+    ))
     db.commit()
-
     return {
-        "success": True,
-        "status": submission.status,
+        "success": True, "status": submission.status,
         "message": f"Exam report submitted successfully from VM! ({docx_found['original_filename'] if docx_found else official_filename})",
         "filename": docx_found["original_filename"] if docx_found else official_filename,
-        "file_attachments": submission.file_attachments,
-        "submission_id": submission.id,
+        "file_attachments": submission.file_attachments, "submission_id": submission.id,
         "submitted_at": now.isoformat()
     }
+
 
 @router.get("/{lab_id}/vms")
 def get_lab_student_vms(
@@ -1245,11 +1316,17 @@ def control_lab_vm(
             )
         )
 
-    from app.services.vm_service import control_student_vm
+    from app.services.vm_service import control_lab_student_vm
 
-    result = control_student_vm(vmid, action)
+    result = control_lab_student_vm(
+        vmid,
+        action,
+        lab_id=lab.id,
+        lab_vm_ids=[configuration.id for configuration in lab.vms],
+        student_usernames=[user.username for user in lab.class_.users if user.role == "student"],
+    )
     if not result["success"]:
-        raise HTTPException(status_code=500, detail=result["message"])
+        raise HTTPException(status_code=result.get("status_code", 500), detail=result["message"])
 
     # Audit log
     log = AuditLog(
@@ -1293,10 +1370,16 @@ def batch_control_lab_vms(
         vmid = vm["vmid"]
         status = vm["status"]
         if action == "stop_all" and status == "running":
-            control_student_vm(vmid, "stop")
+            result = control_student_vm(vmid, "stop")
+            if not result["success"]:
+                logger.error("Batch stop failed | ReqID: %s | %s", current_request_id(), result)
+                raise HTTPException(status_code=502, detail="Không thể dừng tất cả máy ảo. Một số thao tác có thể đã hoàn tất.")
             affected_count += 1
         elif action == "purge_all" and status != "not_created":
-            control_student_vm(vmid, "purge")
+            result = control_student_vm(vmid, "purge")
+            if not result["success"]:
+                logger.error("Batch purge failed | ReqID: %s | %s", current_request_id(), result)
+                raise HTTPException(status_code=502, detail="Không thể xóa tất cả máy ảo. Một số thao tác có thể đã hoàn tất.")
             affected_count += 1
 
     action_text = "stop all" if action == "stop_all" else "purge all"
@@ -1321,7 +1404,8 @@ def upload_lab_attachment(
 ):
     """API tải tệp tài liệu đính kèm cho bài lab (Giảng viên/Admin)"""
     is_image = file.filename.split('.')[-1].lower() in {'png', 'jpg', 'jpeg'}
-    saved_file_info = FileService.save_uploaded_file(file, is_image=is_image)
+    saved_file_info = FileService.save_uploaded_file(
+        file, is_image=is_image, subdirectory=f"lab_attachments/user_{current_user.id}")
     
     return {
         "filename": saved_file_info["saved_filename"],
@@ -1352,7 +1436,10 @@ def list_my_vm_tool_files(
             owner_map[rec.filename] = {
                 "owner_id": rec.uploaded_by_id,
                 "owner_username": rec.uploaded_by.username if rec.uploaded_by else "admin",
-                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator"
+                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator",
+                "sha256": rec.sha256,
+                "approved_sha256": rec.approved_sha256,
+                "approved_version": rec.approved_version,
             }
 
         enriched_files = []
@@ -1360,14 +1447,13 @@ def list_my_vm_tool_files(
             fname = f["filename"]
             info = owner_map.get(fname)
             if info:
-                f["owner_id"] = info["owner_id"]
-                f["owner_username"] = info["owner_username"]
-                f["owner_name"] = info["owner_name"]
+                f.update(info)
             else:
                 # Nếu file có sẵn từ trước hoặc do admin đặt trực tiếp trên host
                 f["owner_id"] = None
                 f["owner_username"] = "system"
                 f["owner_name"] = "System / Admin"
+                f["sha256"] = f["approved_sha256"] = f["approved_version"] = None
             
             # Giảng viên chỉ có quyền xóa nếu là Admin hoặc là chính chủ nhân upload file
             can_delete = (current_user.role == "admin") or (resolved_scope != "common") or (f["owner_username"] == current_user.username)
@@ -1375,8 +1461,9 @@ def list_my_vm_tool_files(
             enriched_files.append(f)
 
         return enriched_files
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("list_my_vm_tool_files failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể lấy danh sách tệp công cụ.")
 
 
 @router.post("/vm-tools/my-files")
@@ -1390,24 +1477,33 @@ def upload_my_vm_tool_file(
     """API Upload file vào không gian riêng hoặc không gian chung của Giảng viên"""
     from app.services.iso_tool_service import IsoToolService
     try:
-        resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
-        result = IsoToolService.upload_file(file, scope=resolved_scope)
-        
-        # Lưu hoặc cập nhật record người sở hữu trong CSDL
-        existing_rec = db.query(VmToolFile).filter(
-            VmToolFile.filename == result['filename'],
-            VmToolFile.scope == resolved_scope
-        ).first()
+        resolved_scope = IsoToolService._sanitize_scope(
+            "common" if scope == "common" else f"lecturer_{current_user.username}"
+        )
+        filename = IsoToolService.normalize_upload_filename(file.filename)
+        IsoToolService.lock_file(db, resolved_scope, filename)
+        existing_rec = IsoToolService.get_file_record(db, resolved_scope, filename)
+        if resolved_scope == "common" and current_user.role != "admin":
+            if existing_rec is not None and existing_rec.uploaded_by_id != current_user.id:
+                raise HTTPException(status_code=403, detail="Bạn không có quyền ghi đè tệp này trong kho chung.")
+            if existing_rec is None and IsoToolService.file_exists(filename, scope=resolved_scope):
+                raise HTTPException(status_code=403, detail="Tệp trong kho chung chưa có chủ sở hữu được xác nhận.")
+
+        result = IsoToolService.upload_file(
+            file, scope=resolved_scope, approved_sha256=existing_rec.approved_sha256 if existing_rec else None,
+        )
 
         if existing_rec:
             existing_rec.uploaded_by_id = current_user.id
             existing_rec.size_bytes = result['size_bytes']
+            existing_rec.sha256 = result["sha256"]
         else:
             new_rec = VmToolFile(
                 filename=result['filename'],
                 scope=resolved_scope,
                 uploaded_by_id=current_user.id,
-                size_bytes=result['size_bytes']
+                size_bytes=result['size_bytes'],
+                sha256=result["sha256"],
             )
             db.add(new_rec)
         
@@ -1423,8 +1519,9 @@ def upload_my_vm_tool_file(
         return result
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("upload_my_vm_tool_file failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể tải tệp lên kho công cụ.")
 
 
 @router.delete("/vm-tools/my-files/{filename}")
@@ -1438,20 +1535,23 @@ def delete_my_vm_tool_file(
     """API Xóa file khỏi không gian riêng hoặc không gian chung (chỉ chủ sở hữu hoặc admin mới được xóa)"""
     from app.services.iso_tool_service import IsoToolService
     try:
-        resolved_scope = "common" if scope == "common" else f"lecturer_{current_user.username}"
+        resolved_scope = IsoToolService._sanitize_scope(
+            "common" if scope == "common" else f"lecturer_{current_user.username}"
+        )
+        filename = IsoToolService.normalize_delete_filename(filename)
+        IsoToolService.lock_file(db, resolved_scope, filename)
+        rec = IsoToolService.get_file_record(db, resolved_scope, filename)
         
         # Kiểm tra quyền: nếu là không gian chung và user không phải admin
         if resolved_scope == "common" and current_user.role != "admin":
-            rec = db.query(VmToolFile).filter(
-                VmToolFile.filename == filename,
-                VmToolFile.scope == "common"
-            ).first()
             if not rec or rec.uploaded_by_id != current_user.id:
                 raise HTTPException(
                     status_code=403, 
                     detail="Permission denied: You can only delete files that you uploaded in Common Drive D:. Other instructors' or system files can only be deleted by an Administrator."
                 )
 
+        if resolved_scope == "common" and rec and rec.approved_sha256:
+            IsoToolService.rebuild_iso(db, exclude_filename=filename)
         IsoToolService.delete_file(filename, scope=resolved_scope)
         
         # Xóa record CSDL nếu có
@@ -1472,8 +1572,9 @@ def delete_my_vm_tool_file(
         return {"success": True, "message": f"Successfully deleted {filename} from {target_desc}"}
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("delete_my_vm_tool_file failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể xóa tệp khỏi kho công cụ.")
 
 
 

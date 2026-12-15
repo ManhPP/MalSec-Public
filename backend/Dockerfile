@@ -12,9 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Sao chép và cài đặt các thư viện Python
-# TC-089: chỉ cài đúng phiên bản + hash đã khóa, chỉ nhận wheel (không chạy setup.py của gói nguồn)
-COPY requirements.lock .
-RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements.lock
+COPY requirements.txt .
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements.txt
 
 # Tạo thư mục lưu file upload của sinh viên
 RUN mkdir -p /app/uploads
@@ -22,4 +21,4 @@ RUN mkdir -p /app/uploads
 # Sao chép toàn bộ mã nguồn backend
 COPY . .
 
-ENTRYPOINT ["uvicorn", "app.main:app"]
+ENTRYPOINT ["uvicorn", "app.main:app", "--no-proxy-headers"]

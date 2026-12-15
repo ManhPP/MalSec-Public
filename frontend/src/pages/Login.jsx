@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../App.jsx'
-import { 
-  ShieldAlert, Key, User, Cpu, ShieldCheck, Binary, Activity, 
+import {
+  ShieldAlert, Key, User, Cpu, ShieldCheck, Binary, Activity,
   Radar, Bug, AlertTriangle, Database, Zap, CheckCircle2, Lock
 } from 'lucide-react'
 
@@ -270,18 +270,20 @@ export default function Login() {
   const [rememberMe, setRememberMe] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  
+
   const { user, login } = useAuth()
   const navigate = useNavigate()
 
-  // Load remembered username. Passwords are never stored in browser storage
-  // (any script on the origin could read them); purge copies saved by older builds.
+  // Load remembered username from LocalStorage
   useEffect(() => {
-    localStorage.removeItem('malsec_saved_password')
-    const savedUser = localStorage.getItem('malsec_saved_username')
-    if (savedUser) {
-      setUsername(savedUser)
-      setRememberMe(true)
+    try {
+      const savedUser = localStorage.getItem('malsec_saved_username')
+      if (savedUser) {
+        setUsername(savedUser)
+        setRememberMe(true)
+      }
+    } catch {
+      // Ignore if browser storage is unavailable
     }
   }, [])
 
@@ -339,6 +341,12 @@ export default function Login() {
         throw new Error(data.detail || 'Authentication failed')
       }
 
+      if (rememberMe) {
+        localStorage.setItem('malsec_saved_username', data.username)
+      } else {
+        localStorage.removeItem('malsec_saved_username')
+      }
+
       // Store session in AuthContext
       // JWT arrives as an HttpOnly cookie; only the non-secret profile is kept client-side.
       login({
@@ -370,7 +378,7 @@ export default function Login() {
 
       {/* Centered Clean Login Card */}
       <div className="login-card-interactive">
-        
+
         {/* Animated Radar Sweep & Logo */}
         <div style={{ textAlign: 'center', marginBottom: '22px' }}>
           <div className="radar-logo-wrapper">
@@ -446,7 +454,7 @@ export default function Login() {
             />
           </div>
 
-          {/* Remember Username Checkbox */}
+          {/* Remember Me Checkbox */}
           <div style={{
             display: 'flex',
             alignItems: 'center',
@@ -473,7 +481,7 @@ export default function Login() {
                   cursor: 'pointer'
                 }}
               />
-              <span>Remember username</span>
+              <span>Remember me</span>
             </label>
 
             <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>

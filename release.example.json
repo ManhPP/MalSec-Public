@@ -1,0 +1,10 @@
+{
+  "source_revision": "REPLACE_WITH_APPROVED_40_CHARACTER_COMMIT",
+  "images": {
+    "db": "postgres:16-alpine@sha256:REPLACE_WITH_APPROVED_DIGEST",
+    "backend": "chiennc4805/malsec-backend@sha256:REPLACE_WITH_APPROVED_DIGEST",
+    "frontend": "chiennc4805/malsec-frontend@sha256:REPLACE_WITH_APPROVED_DIGEST",
+    "guacd": "guacamole/guacd:1.5.5@sha256:REPLACE_WITH_APPROVED_DIGEST",
+    "guacamole": "guacamole/guacamole:1.5.5@sha256:REPLACE_WITH_APPROVED_DIGEST"
+  }
+}

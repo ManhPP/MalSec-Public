@@ -1,3 +1,5 @@
+import { submissionFileUrl, fetchFile, downloadFile } from '../lib/files'
+import SubmissionImage from '../components/SubmissionImage'
 import React, { useState, useEffect, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { 
@@ -1040,6 +1042,11 @@ export default function InstructorDashboard() {
       return
     }
 
+    const csvCell = (value) => {
+      if (typeof value !== 'string') return value == null ? '' : String(value)
+      const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(value) ? "'" + value : value
+      return `"${safe.replace(/"/g, '""')}"`
+    }
     let headers = []
     let csvLines = []
 
@@ -1054,26 +1061,26 @@ export default function InstructorDashboard() {
         'Ho va Ten',
         'Email',
         'Tong so lab da nop',
-        ...visibleTags.map(t => `"${t.replace(/"/g, '""')}"`),
+        ...visibleTags,
         'Diem trung binh (GPA)'
       ]
-      csvLines.push(headers.join(','))
+      csvLines.push(headers.map(csvCell).join(','))
 
       filteredRows.forEach((row, idx) => {
         const line = [
           idx + 1,
-          `"${row.username}"`,
-          `"${row.full_name.replace(/"/g, '""')}"`,
-          `"${row.email || ''}"`,
+          row.username,
+          row.full_name,
+          row.email || '',
           row.completed_labs,
           ...visibleTags.map(t => {
             const tg = row.tag_grades?.[t]
-            if (!tg || tg.average_score === null) return '0'
+            if (!tg || tg.average_score === null) return 0
             return tg.average_score
           }),
           row.average_score !== null && row.average_score !== undefined ? row.average_score : 0
         ]
-        csvLines.push(line.join(','))
+        csvLines.push(line.map(csvCell).join(','))
       })
     } else {
       if (!visibleLabs || visibleLabs.length === 0) {
@@ -1088,27 +1095,27 @@ export default function InstructorDashboard() {
         'So lab da nop',
         ...visibleLabs.map(l => {
           const tagInfo = l.grade_tag ? ` [${l.grade_tag}]` : ''
-          return `"${(l.title + tagInfo).replace(/"/g, '""')}"`
+          return l.title + tagInfo
         }),
         'Diem trung binh (GPA)'
       ]
-      csvLines.push(headers.join(','))
+      csvLines.push(headers.map(csvCell).join(','))
 
       filteredRows.forEach((row, idx) => {
         const line = [
           idx + 1,
-          `"${row.username}"`,
-          `"${row.full_name.replace(/"/g, '""')}"`,
-          `"${row.email || ''}"`,
+          row.username,
+          row.full_name,
+          row.email || '',
           row.completed_labs,
           ...visibleLabs.map(l => {
             const g = row.grades[String(l.id)]
-            if (!g || g.final_score === null) return '0'
+            if (!g || g.final_score === null) return 0
             return g.final_score
           }),
           row.average_score !== null && row.average_score !== undefined ? row.average_score : 0
         ]
-        csvLines.push(line.join(','))
+        csvLines.push(line.map(csvCell).join(','))
       })
     }
 
@@ -1150,7 +1157,7 @@ export default function InstructorDashboard() {
         }
       }
 
-      // 3. Fetch All Students (for class management search/assign)
+      // 3. Fetch students in managed classes (for class management search/assign)
       const sRes = await fetch('/api/users/', {
       })
       if (sRes.ok) setAllStudents(await sRes.json())
@@ -1396,77 +1403,66 @@ export default function InstructorDashboard() {
   }
 
   // Document Preview Handler (PDF / DOCX)
-  const handleOpenDocPreview = async (attachment) => {
-    if (!attachment || !attachment.filepath) return
-    const fileUrl = `/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`
-    const filename = attachment.original_filename || 'document'
-    const ext = filename.split('.').pop().toLowerCase()
-
-    setPreviewError('')
-    const isCode = ['c', 'cpp', 'h', 'hpp', 'py', 'java', 'asm', 's', 'js', 'ts', 'html', 'css', 'json', 'sql', 'sh', 'ps1', 'rs', 'go', 'txt', 'log'].includes(ext)
-    setPreviewDoc({
-      filename,
-      filepath: attachment.filepath,
-      url: fileUrl,
-      type: ext === 'docx' ? 'docx' : ext === 'pdf' ? 'pdf' : ['png', 'jpg', 'jpeg'].includes(ext) ? 'image' : isCode ? 'code' : 'other',
-      content: ''
-    })
-
-    // If Code / Text, fetch text content directly
-    if (isCode) {
-      setPreviewLoading(true)
-      try {
-        const res = await fetch(fileUrl)
-        if (!res.ok) throw new Error('Unable to download source code file from server')
-        const textContent = await res.text()
-        setPreviewDoc(prev => prev ? { ...prev, content: textContent } : null)
-      } catch (err) {
-        console.error('Error loading code file:', err)
-        setPreviewError('Source code preview error: ' + err.message)
-      } finally {
-        setPreviewLoading(false)
-      }
-      return
+  const previewRequestRef = useRef(null)
+  useEffect(() => () => previewRequestRef.current?.abort(), [])
+  useEffect(() => {
+    const url = previewDoc?.url
+    return () => { if (url) URL.revokeObjectURL(url) }
+  }, [previewDoc?.url])
+  const handleDownloadFile = async (attachment) => {
+    try {
+      await downloadFile(submissionFileUrl(attachment.filepath, true), attachment.original_filename || attachment.filename)
+    } catch (err) {
+      setError(err.message)
     }
+  }
 
-    // If DOCX, fetch arrayBuffer and render via docx-preview
-    if (ext === 'docx') {
-      setPreviewLoading(true)
-      try {
-        const res = await fetch(fileUrl)
-        if (!res.ok) throw new Error('Unable to download Word document from server')
-        const arrayBuffer = await res.arrayBuffer()
-        
-        // Wait small tick for modal DOM node to mount
-        setTimeout(async () => {
-          if (docxContainerRef.current) {
-            docxContainerRef.current.innerHTML = ''
-            await renderAsync(arrayBuffer, docxContainerRef.current, null, {
-              className: 'docx-preview-content',
-              inWrapper: false,
-              ignoreWidth: false,
-              ignoreHeight: false,
-              breakPages: true
-            })
-            // Xóa triệt để mọi inline style background gray hoặc thẻ STYLE nội bộ nếu có
-            const grayEls = docxContainerRef.current.querySelectorAll('*')
-            grayEls.forEach(el => {
-              if (el.style && (el.style.background === 'gray' || el.style.backgroundColor === 'gray')) {
-                el.style.background = '#ffffff'
-              }
-            })
+  const handleOpenDocPreview = async (attachment) => {
+    if (!attachment?.filepath) return
+    previewRequestRef.current?.abort()
+    const controller = new AbortController()
+    previewRequestRef.current = controller
+    const filename = attachment.original_filename || attachment.filename || 'document'
+    const ext = filename.split('.').pop().toLowerCase()
+    const isCode = ['c', 'cpp', 'h', 'hpp', 'py', 'java', 'asm', 's', 'js', 'ts', 'html', 'css', 'json', 'sql', 'sh', 'ps1', 'rs', 'go', 'txt', 'log'].includes(ext)
+    const type = ext === 'docx' ? 'docx' : ext === 'pdf' ? 'pdf' : ['png', 'jpg', 'jpeg'].includes(ext) ? 'image' : isCode ? 'code' : 'other'
+    setPreviewError('')
+    setPreviewLoading(true)
+    setPreviewDoc({ filename, filepath: attachment.filepath, url: '', type, content: '' })
+    try {
+      const response = await fetchFile(submissionFileUrl(attachment.filepath), controller.signal)
+      if (isCode) {
+        const content = await response.text()
+        if (!controller.signal.aborted) setPreviewDoc(prev => prev ? { ...prev, content } : null)
+      } else if (type === 'docx') {
+        const buffer = await response.arrayBuffer()
+        if (controller.signal.aborted || !docxContainerRef.current) return
+        docxContainerRef.current.innerHTML = ''
+        await renderAsync(buffer, docxContainerRef.current, null, {
+          className: 'docx-preview-content', inWrapper: false,
+          ignoreWidth: false, ignoreHeight: false, breakPages: true
+        })
+        if (controller.signal.aborted || !docxContainerRef.current) return
+        docxContainerRef.current.querySelectorAll('*').forEach(el => {
+          if (el.style && (el.style.background === 'gray' || el.style.backgroundColor === 'gray')) {
+            el.style.background = '#ffffff'
           }
-          setPreviewLoading(false)
-        }, 150)
-      } catch (err) {
-        console.error('Error rendering DOCX:', err)
-        setPreviewError('Error displaying DOCX document: ' + err.message)
-        setPreviewLoading(false)
+        })
+      } else if (type === 'pdf' || type === 'image') {
+        const blob = await response.blob()
+        if (controller.signal.aborted) return
+        const url = URL.createObjectURL(blob)
+        setPreviewDoc(prev => prev ? { ...prev, url } : null)
       }
+    } catch (err) {
+      if (!controller.signal.aborted) setPreviewError(err.message)
+    } finally {
+      if (!controller.signal.aborted) setPreviewLoading(false)
     }
   }
 
   const handleCloseDocPreview = () => {
+    previewRequestRef.current?.abort()
     setPreviewDoc(null)
     setPreviewLoading(false)
     setPreviewError('')
@@ -1544,15 +1540,23 @@ export default function InstructorDashboard() {
   }
 
   // CSV Grade Export
-  const handleExportCSV = () => {
+  const handleExportCSV = async () => {
     if (!selectedLab) return
-    window.open(`/api/submissions/lab/${selectedLab.id}/export`, '_blank')
+    try {
+      await downloadFile(`/api/submissions/lab/${selectedLab.id}/export`)
+    } catch (err) {
+      setError(err.message)
+    }
   }
 
   // Bulk ZIP Reports Download
-  const handleBulkDownload = () => {
+  const handleBulkDownload = async () => {
     if (!selectedLab) return
-    window.open(`/api/submissions/lab/${selectedLab.id}/bulk-download`, '_blank')
+    try {
+      await downloadFile(`/api/submissions/lab/${selectedLab.id}/bulk-download`)
+    } catch (err) {
+      setError(err.message)
+    }
   }
 
   // Individual extension handler
@@ -5625,15 +5629,13 @@ export default function InstructorDashboard() {
                                       <Eye size={14} /> Preview
                                     </button>
                                   )}
-                                  <a 
-                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
+                                  <button
+                                    type="button" onClick={() => handleDownloadFile(attachment)}
                                     className="btn btn-secondary" 
                                     style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
-                                    target="_blank" 
-                                    rel="noreferrer"
                                   >
                                     <Download size={13} /> Download
-                                  </a>
+                                  </button>
                                 </div>
                               </div>
                             )
@@ -5718,11 +5720,11 @@ export default function InstructorDashboard() {
                                       {/* Display inline if image */}
                                       {ext in {png:1, jpg:1, jpeg:1} ? (
                                         <div style={{ background: '#000', padding: '10px', borderRadius: '8px', display: 'inline-block', maxWidth: '100%' }}>
-                                          <img 
-                                            src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`} 
+                                          <SubmissionImage
+                                            src={submissionFileUrl(attachment.filepath)}
                                             alt="Screenshot" 
                                             style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
-                                            onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`, '_blank')}
+                                            onClick={() => handleOpenDocPreview(attachment)}
                                           />
                                         </div>
                                       ) : ext === 'zip' ? (
@@ -5736,15 +5738,13 @@ export default function InstructorDashboard() {
                                             [+] Status: <b>CLEAN (NO LIVE MALICIOUS THREAT DETECTED)</b>
                                           </div>
                                           <div style={{ marginTop: '8px' }}>
-                                            <a 
-                                              href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
+                                            <button
+                                              type="button" onClick={() => handleDownloadFile(attachment)}
                                               className="btn btn-secondary" 
                                               style={{ padding: '5px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                              target="_blank" 
-                                              rel="noreferrer"
                                             >
                                               <Download size={13} /> Download ZIP
-                                            </a>
+                                            </button>
                                           </div>
                                         </div>
                                       ) : (
@@ -5762,15 +5762,13 @@ export default function InstructorDashboard() {
                                           )}
 
                                           {/* RAW DOWNLOAD BUTTON */}
-                                          <a 
-                                            href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
+                                          <button
+                                            type="button" onClick={() => handleDownloadFile(attachment)}
                                             className="btn btn-secondary" 
                                             style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
-                                            target="_blank" 
-                                            rel="noreferrer"
                                           >
                                             <Download size={13} /> Download File
-                                          </a>
+                                          </button>
                                         </div>
                                       )}
                                     </div>
@@ -6217,11 +6215,11 @@ export default function InstructorDashboard() {
                                               {/* Display inline if image */}
                                               {ext in {png:1, jpg:1, jpeg:1} ? (
                                                 <div style={{ background: '#000', padding: '10px', borderRadius: '8px', display: 'inline-block', maxWidth: '100%' }}>
-                                                  <img 
-                                                    src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`} 
+                                                  <SubmissionImage
+                                                    src={submissionFileUrl(attachment.filepath)}
                                                     alt="Screenshot" 
                                                     style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
-                                                    onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`, '_blank')}
+                                                    onClick={() => handleOpenDocPreview(attachment)}
                                                   />
                                                 </div>
                                               ) : ext === 'zip' ? (
@@ -6234,15 +6232,13 @@ export default function InstructorDashboard() {
                                                     [+] Status: <b>CLEAN (NO LIVE MALICIOUS THREAT DETECTED)</b>
                                                   </div>
                                                   <div style={{ marginTop: '8px' }}>
-                                                    <a 
-                                                      href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
+                                                    <button
+                                                      type="button" onClick={() => handleDownloadFile(attachment)}
                                                       className="btn btn-secondary" 
                                                       style={{ padding: '5px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                                      target="_blank" 
-                                                      rel="noreferrer"
                                                     >
                                                       <Download size={13} /> Download ZIP
-                                                    </a>
+                                                    </button>
                                                   </div>
                                                 </div>
                                               ) : (
@@ -6258,15 +6254,13 @@ export default function InstructorDashboard() {
                                                     </button>
                                                   )}
 
-                                                  <a 
-                                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
+                                                  <button
+                                                    type="button" onClick={() => handleDownloadFile(attachment)}
                                                     className="btn btn-secondary" 
                                                     style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
-                                                    target="_blank" 
-                                                    rel="noreferrer"
                                                   >
                                                     <Download size={13} /> Download File
-                                                  </a>
+                                                  </button>
                                                 </div>
                                               )}
                                             </div>
@@ -7631,15 +7625,13 @@ export default function InstructorDashboard() {
                 </h3>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <a 
-                  href={`${previewDoc.url}&download=true`} 
+                <button
+                  type="button" onClick={() => handleDownloadFile({ ...previewDoc, original_filename: previewDoc.filename })}
                   className="btn btn-secondary" 
                   style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
-                  target="_blank" 
-                  rel="noreferrer"
                 >
                   <Download size={13} /> Download Original
-                </a>
+                </button>
                 <button 
                   type="button" 
                   onClick={handleCloseDocPreview} 
@@ -7665,20 +7657,18 @@ export default function InstructorDashboard() {
                 <div style={{ margin: '24px auto', maxWidth: '600px', padding: '20px', background: '#fee2e2', border: '1px solid #f87171', borderRadius: '8px', color: '#991b1b', textAlign: 'center' }}>
                   <p style={{ fontWeight: 'bold', marginBottom: '8px' }}>Unable to display document directly</p>
                   <p style={{ fontSize: '13px', marginBottom: '16px' }}>{previewError}</p>
-                  <a 
-                    href={`${previewDoc.url}&download=true`} 
+                  <button
+                    type="button" onClick={() => handleDownloadFile({ ...previewDoc, original_filename: previewDoc.filename })}
                     className="btn btn-primary"
                     style={{ padding: '8px 16px', fontSize: '13px' }}
-                    target="_blank" 
-                    rel="noreferrer"
                   >
                     <Download size={14} style={{ marginRight: '6px' }} /> Download to view
-                  </a>
+                  </button>
                 </div>
               )}
 
               {/* PDF Preview: Native Browser Viewer via iframe */}
-              {previewDoc.type === 'pdf' && !previewError && (
+              {previewDoc.type === 'pdf' && previewDoc.url && !previewError && (
                 <iframe
                   src={previewDoc.url}
                   title={previewDoc.filename}

@@ -1,9 +1,10 @@
-# TC-089: không đưa venv/cache/secret/file upload trên máy vào image
-__pycache__
 **/__pycache__
-*.pyc
-.venv
+**/*.pyc
+.git
+.env
+.env.*
 venv
-.env*
+.venv
+uploads
 app/uploads/*
 !app/uploads/.gitkeep

@@ -5,11 +5,11 @@ from io import StringIO
 import csv
 from app.database import get_db
 from app.models import User, Class, AuditLog, user_class_association, VmToolFile
-from app.schemas import AuditLogOut, UserOut
+from app.schemas import AuditLogOut, UserOut, VmToolApproval
 from app.security import require_admin, get_password_hash
 from app.config import settings
 from app.logging_config import logger
-from app.request_utils import get_client_ip
+from app.request_utils import get_client_ip, current_request_id
 from app.password_policy import validate_password
 
 router = APIRouter(prefix="/admin", tags=["Admin Operations"])
@@ -41,7 +41,8 @@ def import_students_csv(
     try:
         validate_password(settings.DEFAULT_STUDENT_PASSWORD)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"DEFAULT_STUDENT_PASSWORD: {exc}") from exc
+        logger.exception("import_students_csv failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=400, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.") from exc
 
     try:
         content = file.file.read().decode('utf-8-sig')
@@ -130,7 +131,8 @@ def import_students_csv(
     except HTTPException:
         raise
     except Exception as e:
-        logger.warning(f"[CSV_IMPORT_FAILED] {type(e).__name__}: {e}")
+        db.rollback()
+        logger.warning(f"[CSV_IMPORT_FAILED] {type(e).__name__}: {e} | ReqID: {current_request_id()}")
         raise HTTPException(
             status_code=400,
             detail="Cấu trúc hoặc dữ liệu file CSV không hợp lệ. Kiểm tra lại các cột và dữ liệu."
@@ -175,6 +177,7 @@ def list_vm_tool_files(
     """API Liệt kê danh sách các file trong ổ đĩa chia sẻ D:\ (kho chung hoặc kho riêng giảng viên) kèm thông tin owner"""
     from app.services.iso_tool_service import IsoToolService
     try:
+        scope = IsoToolService._sanitize_scope(scope)
         files = IsoToolService.list_files(scope=scope)
         records = db.query(VmToolFile).filter(VmToolFile.scope == scope).all()
         owner_map = {}
@@ -182,7 +185,10 @@ def list_vm_tool_files(
             owner_map[rec.filename] = {
                 "owner_id": rec.uploaded_by_id,
                 "owner_username": rec.uploaded_by.username if rec.uploaded_by else "admin",
-                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator"
+                "owner_name": rec.uploaded_by.full_name if rec.uploaded_by else "Administrator",
+                "sha256": rec.sha256,
+                "approved_sha256": rec.approved_sha256,
+                "approved_version": rec.approved_version,
             }
 
         enriched_files = []
@@ -190,18 +196,18 @@ def list_vm_tool_files(
             fname = f["filename"]
             info = owner_map.get(fname)
             if info:
-                f["owner_id"] = info["owner_id"]
-                f["owner_username"] = info["owner_username"]
-                f["owner_name"] = info["owner_name"]
+                f.update(info)
             else:
                 f["owner_id"] = None
                 f["owner_username"] = "system"
                 f["owner_name"] = "System / Admin"
+                f["sha256"] = f["approved_sha256"] = f["approved_version"] = None
             f["can_delete"] = True  # Admin có quyền xóa tất cả file
             enriched_files.append(f)
         return enriched_files
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("list_vm_tool_files failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.")
 
 
 @router.post("/vm-tools/files")
@@ -215,23 +221,25 @@ def upload_vm_tool_file(
     """API Upload file công cụ/mã độc mới lên ổ đĩa chia sẻ D:\ (kho chung hoặc kho riêng)"""
     from app.services.iso_tool_service import IsoToolService
     try:
-        result = IsoToolService.upload_file(file, scope=scope)
-        
-        # Cập nhật record owner trong CSDL
-        existing_rec = db.query(VmToolFile).filter(
-            VmToolFile.filename == result['filename'],
-            VmToolFile.scope == scope
-        ).first()
+        scope = IsoToolService._sanitize_scope(scope)
+        filename = IsoToolService.normalize_upload_filename(file.filename)
+        IsoToolService.lock_file(db, scope, filename)
+        existing_rec = IsoToolService.get_file_record(db, scope, filename)
+        result = IsoToolService.upload_file(
+            file, scope=scope, approved_sha256=existing_rec.approved_sha256 if existing_rec else None,
+        )
 
         if existing_rec:
             existing_rec.uploaded_by_id = current_user.id
             existing_rec.size_bytes = result['size_bytes']
+            existing_rec.sha256 = result["sha256"]
         else:
             new_rec = VmToolFile(
                 filename=result['filename'],
                 scope=scope,
                 uploaded_by_id=current_user.id,
-                size_bytes=result['size_bytes']
+                size_bytes=result['size_bytes'],
+                sha256=result["sha256"],
             )
             db.add(new_rec)
 
@@ -246,8 +254,61 @@ def upload_vm_tool_file(
         return result
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("upload_vm_tool_file failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể tải tệp lên kho công cụ.")
+
+
+@router.post("/vm-tools/files/{filename}/approve")
+def approve_vm_tool_file(
+    filename: str,
+    approval: VmToolApproval,
+    request: Request,
+    scope: str = "common",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Approve the verified bytes of a tool already in the repository."""
+    from app.services.iso_tool_service import IsoToolService
+    scope = IsoToolService._sanitize_scope(scope)
+    filename = IsoToolService.normalize_upload_filename(filename)
+    IsoToolService.lock_file(db, scope, filename)
+    record = IsoToolService.get_file_record(db, scope, filename)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi tệp công cụ.")
+
+    expected = approval.sha256.lower()
+    if record.approved_sha256 is not None and record.approved_sha256 != expected:
+        raise HTTPException(status_code=409, detail="Tệp đã có phiên bản được phê duyệt.")
+    if record.sha256 is not None and record.sha256 != expected:
+        raise HTTPException(status_code=409, detail="SHA-256 cần duyệt không khớp với tệp đã upload.")
+    try:
+        actual = IsoToolService.read_file_sha256(filename, scope)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail="Không thể xác minh SHA-256 của tệp trong kho.") from exc
+    if actual != expected:
+        raise HTTPException(status_code=409, detail="Nội dung trong kho không khớp SHA-256 cần duyệt.")
+
+    if not record.approved_version:
+        record.sha256 = actual
+        record.approved_sha256 = actual
+        record.approved_version = 1
+        db.add(AuditLog(
+            user_id=current_user.id,
+            action="vm_tool_approve",
+            target=f"Approved {filename} in {scope} (v1, SHA-256 {actual})",
+            ip_address=get_client_ip(request),
+        ))
+    version = record.approved_version
+    # Make the approval durable before publishing an ISO that contains the file.
+    db.commit()
+    if scope == "common":
+        try:
+            IsoToolService.rebuild_iso(db)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail="Tệp đã được duyệt. Dựng lại ISO kho chung thất bại.") from exc
+        db.commit()
+    return {"filename": filename, "scope": scope, "approved_sha256": actual, "approved_version": version}
 
 
 @router.delete("/vm-tools/files/{filename}")
@@ -261,6 +322,12 @@ def delete_vm_tool_file(
     """API Xóa file khỏi ổ đĩa chia sẻ D:\ (kho chung hoặc kho riêng)"""
     from app.services.iso_tool_service import IsoToolService
     try:
+        scope = IsoToolService._sanitize_scope(scope)
+        filename = IsoToolService.normalize_delete_filename(filename)
+        IsoToolService.lock_file(db, scope, filename)
+        rec = IsoToolService.get_file_record(db, scope, filename)
+        if scope == "common" and rec and rec.approved_sha256:
+            IsoToolService.rebuild_iso(db, exclude_filename=filename)
         IsoToolService.delete_file(filename, scope=scope)
         
         db.query(VmToolFile).filter(
@@ -279,8 +346,9 @@ def delete_vm_tool_file(
         return {"success": True, "message": f"Successfully deleted {filename} from Drive D: ({scope})"}
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("delete_vm_tool_file failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể xóa tệp khỏi kho công cụ.")
 
 
 @router.post("/vm-tools/sync-vms")
@@ -292,6 +360,7 @@ def sync_vm_tools_to_active_vms(
     """API Đồng bộ remount ổ đĩa D:\ cho tất cả các máy ảo sinh viên đang hoạt động"""
     from app.services.iso_tool_service import IsoToolService
     try:
+        IsoToolService.rebuild_iso(db)
         result = IsoToolService.sync_to_running_vms()
         
         log = AuditLog(
@@ -303,5 +372,6 @@ def sync_vm_tools_to_active_vms(
         db.add(log)
         db.commit()
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("sync_vm_tools_to_active_vms failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.")

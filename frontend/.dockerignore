@@ -1,4 +1,6 @@
-# TC-089: không đưa thư viện/bản build/secret trên máy vào image
 node_modules
 dist
-.env*
+.git
+.env
+.env.*
+npm-debug.log*

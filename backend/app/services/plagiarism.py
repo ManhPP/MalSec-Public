@@ -7,7 +7,7 @@ class PlagiarismService:
     @staticmethod
     def tokenize(text: str) -> set:
         """Làm sạch văn bản, tách thành tập hợp các từ (tokens)"""
-        if not text:
+        if not isinstance(text, str) or not text:
             return set()
         # Chuyển chữ thường, loại bỏ ký tự đặc biệt, giữ lại ký tự alphanumeric Tiếng Việt
         cleaned_text = re.sub(r'[^\w\s]', '', text.lower())
@@ -70,8 +70,12 @@ class PlagiarismService:
             student_name = other_student.full_name if other_student else f"Sinh viên ID {other_sub.student_id}"
 
             for field_id, field_label in textarea_fields.items():
-                text_curr = current_sub.answers.get(field_id, "")
-                text_other = other_sub.answers.get(field_id, "")
+                current_answers = current_sub.answers if isinstance(current_sub.answers, dict) else {}
+                other_answers = other_sub.answers if isinstance(other_sub.answers, dict) else {}
+                text_curr = current_answers.get(field_id, "")
+                text_other = other_answers.get(field_id, "")
+                if not isinstance(text_curr, str) or not isinstance(text_other, str):
+                    continue
 
                 # Chỉ so sánh nếu cả 2 đều có nội dung dài (> 20 ký tự)
                 if len(text_curr) > 20 and len(text_other) > 20:

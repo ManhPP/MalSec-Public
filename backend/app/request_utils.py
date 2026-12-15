@@ -1,4 +1,5 @@
 import contextvars
+import ipaddress
 from typing import Optional
 from fastapi import Request
 from jose import jwt
@@ -15,13 +16,17 @@ def current_request_id() -> Optional[str]:
 
 
 def get_client_ip(request: Request) -> str:
-    """IP client cho audit và rate limit (TC-097).
-    Chỉ tin X-Real-IP do nginx ghi đè bằng địa chỉ nó thấy (sau Cloudflare thì nginx realip
-    đã đổi thành IP thật); CF-Connecting-IP / X-Forwarded-For do client tự gửi bị bỏ qua."""
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
-    return request.client.host if request.client else "unknown"
+    """Chỉ nhận X-Real-IP từ proxy tin cậy; request trực tiếp dùng địa chỉ TCP."""
+    peer = request.client.host if request.client else "unknown"
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+        if any(peer_ip in network for network in settings.TRUSTED_PROXY_NETWORKS):
+            real_ip = request.headers.get("x-real-ip", "").strip()
+            if real_ip:
+                return str(ipaddress.ip_address(real_ip))
+    except ValueError:
+        pass
+    return peer
 
 
 def _request_token(request: Request) -> str:

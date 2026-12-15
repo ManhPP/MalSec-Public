@@ -67,6 +67,14 @@ class Settings:
         )
         # Cookie phiên luôn Secure; chỉ đặt false khi thử qua HTTP không phải localhost.
         self.AUTH_COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "true").strip().lower() != "false"
+        # Chỉ proxy có địa chỉ trong danh sách này được cung cấp X-Real-IP.
+        try:
+            self.TRUSTED_PROXY_NETWORKS = [
+                ipaddress.ip_network(value.strip(), strict=False)
+                for value in os.getenv("TRUSTED_PROXY_IPS", "").split(",") if value.strip()
+            ]
+        except ValueError as exc:
+            raise RuntimeError("TRUSTED_PROXY_IPS must contain IP addresses or CIDRs") from exc
 
         # Initial deployment seed. These values are only used for an empty database.
         self.INITIAL_ADMIN_USERNAME = _required_env("INITIAL_ADMIN_USERNAME")
@@ -83,6 +91,7 @@ class Settings:
             )
         self.UPLOAD_DIR = _required_env("UPLOAD_DIR")
         self.MAX_FILE_SIZE_MB = _required_int("MAX_FILE_SIZE_MB", minimum=1)
+        self.ARCHIVE_LIMIT_ENTRIES = _required_int("ARCHIVE_LIMIT_ENTRIES", minimum=1)
         self.ALLOWED_EXTENSIONS = {
             item.lower().lstrip(".") for item in _required_csv("ALLOWED_EXTENSIONS")
         }
@@ -106,6 +115,7 @@ class Settings:
         self.PVE_SSH_HOST = os.getenv("PVE_SSH_HOST", self.PVE_API_HOST)
         self.PVE_SSH_USER = os.getenv("PVE_SSH_USER", "root")
         self.PVE_SSH_KEY = os.getenv("PVE_SSH_KEY", "/root/.ssh/id_pve_sync")
+        self.PVE_SSH_KNOWN_HOSTS = os.getenv("PVE_SSH_KNOWN_HOSTS", "/root/.ssh/known_hosts")
         self.PVE_TOOLS_DIR = os.getenv("PVE_TOOLS_DIR", "/var/lib/vz/template/iso/tools-content")
         self.PVE_ISO_PATH = os.getenv("PVE_ISO_PATH", "/var/lib/vz/template/iso/tools-1001.iso")
 

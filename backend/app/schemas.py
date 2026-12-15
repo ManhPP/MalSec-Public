@@ -6,7 +6,9 @@ from app.password_policy import validate_password
 
 # --- TOKEN & LOGIN SCHEMAS ---
 class Token(BaseModel):
-    # JWT không trả trong JSON; trình duyệt nhận qua Set-Cookie HttpOnly.
+    # Trả token cho API client; trình duyệt dùng cookie HttpOnly.
+    access_token: str
+    token_type: str
     role: str
     full_name: str
     username: str
@@ -65,6 +67,9 @@ class UserUpdate(BaseModel):
         if password is not None:
             validate_password(password)
         return password
+    
+class VmToolApproval(BaseModel):
+    sha256: str = Field(pattern=r"^[A-Fa-f0-9]{64}$")
 
 class UserOut(UserBase):
     id: int
@@ -377,11 +382,20 @@ class SubmissionOut(BaseModel):
     plagiarism_score: float
     plagiarism_details: Optional[List[Dict[str, Any]]] = []
 
+    @field_validator("answers", mode="before")
+    @classmethod
+    def _coerce_answers(cls, value):
+        # Dữ liệu cũ có thể bị lưu sai kiểu (list/chuỗi); trả về dict rỗng thay vì lỗi 500
+        if not isinstance(value, dict):
+            return {}
+        return {key: item if isinstance(item, str) else "" for key, item in value.items()}
+
     class Config:
         from_attributes = True
 
 class GradeSubmissionSchema(BaseModel):
-    score: float
+    # Thang điểm 0 - 10 (không chấp nhận NaN/Infinity)
+    score: float = Field(..., ge=0, le=10, allow_inf_nan=False)
     comment: Optional[str] = None
     request_resubmit: Optional[bool] = False
 

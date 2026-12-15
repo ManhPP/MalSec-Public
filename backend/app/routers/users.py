@@ -5,7 +5,8 @@ from app.database import get_db
 from app.models import User, Class, AuditLog
 from app.schemas import UserOut, UserCreate, UserUpdate
 from app.security import require_admin, require_lecturer, get_current_user, get_password_hash
-from app.request_utils import get_client_ip
+from app.request_utils import get_client_ip, current_request_id
+from app.logging_config import logger
 from app.services.session_service import lock_user, revoke_sessions, cleanup_user
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -15,9 +16,12 @@ def get_users(
     db: Session = Depends(get_db), 
     current_user: User = Depends(require_lecturer)
 ):
-    """API Lấy danh sách tài khoản (Admin lấy tất cả, Giảng viên chỉ lấy Sinh viên)"""
+    """API Lấy danh sách tài khoản (Admin lấy tất cả, Giảng viên lấy Sinh viên thuộc lớp phụ trách)"""
     if current_user.role == "lecturer":
-        return db.query(User).filter(User.role == "student").order_by(User.id.desc()).all()
+        return db.query(User).filter(
+            User.role == "student",
+            User.classes.any(Class.users.any(id=current_user.id))
+        ).order_by(User.id.desc()).all()
     return db.query(User).order_by(User.id.desc()).all()
 
 @router.get("/{user_id}", response_model=UserOut)
@@ -146,6 +150,15 @@ def update_user(
     for action, detail in changes:
         db.add(AuditLog(user_id=current_user.id, action=action, target=f"{detail}: {user.username}", ip_address=ip))
     db.commit()
+
+    if user_data.is_active is False and user.role == "student":
+        from app.services.vm_service import VMProvisionError, stop_scoped_student_vms
+
+        try:
+            stop_scoped_student_vms({user.username}, lab_ids=None)
+        except VMProvisionError as exc:
+            logger.exception("update_user failed | ReqID: %s", current_request_id())
+            raise HTTPException(status_code=502, detail="Tài khoản đã bị vô hiệu hóa. Không thể dừng máy ảo; vui lòng thử lại.") from exc
     
     return user
 
