@@ -8,7 +8,8 @@ from app.models import User, Class, AuditLog, user_class_association, VmToolFile
 from app.schemas import AuditLogOut, UserOut, VmToolApproval
 from app.security import require_admin, get_password_hash
 from app.config import settings
-from app.request_utils import get_client_ip
+from app.request_utils import get_client_ip, current_request_id
+from app.logging_config import logger
 from app.password_policy import validate_password
 
 router = APIRouter(prefix="/admin", tags=["Admin Operations"])
@@ -40,7 +41,8 @@ def import_students_csv(
     try:
         validate_password(settings.DEFAULT_STUDENT_PASSWORD)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"DEFAULT_STUDENT_PASSWORD: {exc}") from exc
+        logger.exception("import_students_csv failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=400, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.") from exc
 
     try:
         content = file.file.read().decode('utf-8-sig')
@@ -126,11 +128,10 @@ def import_students_csv(
             "message": f"Data import successful! Created {imported_count} new students, skipped {skipped_count} existing records, created {created_classes_count} classes.",
             "details": details
         }
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"CSV file structure or data error: {str(e)}"
-        )
+    except Exception:
+        db.rollback()
+        logger.exception("import_students_csv failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=400, detail="Không thể nhập CSV. Vui lòng kiểm tra cấu trúc và dữ liệu tệp.")
 
 @router.post("/vms/clean-orphaned")
 def clean_orphaned_vms(
@@ -199,8 +200,9 @@ def list_vm_tool_files(
             f["can_delete"] = True  # Admin có quyền xóa tất cả file
             enriched_files.append(f)
         return enriched_files
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("list_vm_tool_files failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.")
 
 
 @router.post("/vm-tools/files")
@@ -247,8 +249,9 @@ def upload_vm_tool_file(
         return result
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("upload_vm_tool_file failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể tải tệp lên kho công cụ.")
 
 
 @router.post("/vm-tools/files/{filename}/approve")
@@ -338,8 +341,9 @@ def delete_vm_tool_file(
         return {"success": True, "message": f"Successfully deleted {filename} from Drive D: ({scope})"}
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("delete_vm_tool_file failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể xóa tệp khỏi kho công cụ.")
 
 
 @router.post("/vm-tools/sync-vms")
@@ -363,5 +367,6 @@ def sync_vm_tools_to_active_vms(
         db.add(log)
         db.commit()
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("sync_vm_tools_to_active_vms failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=500, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.")

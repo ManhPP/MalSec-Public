@@ -384,7 +384,9 @@ class SubmissionOut(BaseModel):
     @classmethod
     def _coerce_answers(cls, value):
         # Dữ liệu cũ có thể bị lưu sai kiểu (list/chuỗi); trả về dict rỗng thay vì lỗi 500
-        return value if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            return {}
+        return {key: item if isinstance(item, str) else "" for key, item in value.items()}
 
     class Config:
         from_attributes = True

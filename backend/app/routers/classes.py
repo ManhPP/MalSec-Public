@@ -6,7 +6,9 @@ from app.database import get_db
 from app.models import Class, User, AuditLog
 from app.schemas import ClassOut, ClassCreate, ClassUpdate, ClassWithStudents
 from app.security import require_lecturer, require_admin, require_any_user
-from app.request_utils import get_client_ip
+from app.request_utils import get_client_ip, current_request_id
+from app.logging_config import logger
+from app.services.file_service import FileService
 
 router = APIRouter(prefix="/classes", tags=["Classes"])
 
@@ -263,7 +265,8 @@ def delete_class(
         for lab_id in lab_ids:
             delete_lab_groups(lab_id)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Cannot delete lab groups: {exc}") from exc
+        logger.exception("delete_class failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=502, detail="Không thể xóa máy ảo của lớp học. Vui lòng thử lại.") from exc
 
     # 1. Thu thập và xóa an toàn các file vật lý đính kèm trên ổ cứng
     if lab_ids:
@@ -271,8 +274,12 @@ def delete_class(
         for sub in submissions:
             attachments = sub.file_attachments or []
             for att in attachments:
-                filepath = att.get("filepath")
-                if filepath and os.path.exists(filepath):
+                try:
+                    filepath = FileService.resolve_upload_path(att.get("filepath"))
+                except HTTPException:
+                    logger.warning("[DELETE_CLASS] Skipped attachment outside uploads")
+                    continue
+                if os.path.isfile(filepath):
                     try:
                         # Kiểm tra xem có bài nộp nào ngoài các lab bị xóa này đang dùng chung file không
                         other_sub_using = db.query(Submission).filter(~Submission.lab_id.in_(lab_ids)).all()
@@ -378,7 +385,8 @@ def remove_student_from_class(
         # Retrying after a failed stop must also work after membership was removed.
         stop_scoped_student_vms({student.username}, lab_ids={lab.id for lab in class_.labs})
     except VMProvisionError as exc:
-        raise HTTPException(status_code=502, detail=f"Sinh viên đã bị gỡ khỏi lớp. {exc}") from exc
+        logger.exception("remove_student_from_class failed | ReqID: %s", current_request_id())
+        raise HTTPException(status_code=502, detail="Sinh viên đã bị gỡ khỏi lớp. Không thể dừng máy ảo; vui lòng thử lại.") from exc
         
     return {"message": "Student removed from class successfully"}
 

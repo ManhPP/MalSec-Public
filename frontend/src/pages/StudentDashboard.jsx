@@ -3046,8 +3046,6 @@ export default function StudentDashboard() {
                                 )}
                                 <button
                                   type="button" onClick={() => handleDownloadFile(att)}
-                                <a
-                                  href={`/api/submissions/file?path=${encodeURIComponent(att.filepath)}&download=true`}
                                   className="btn btn-secondary"
                                   style={{ padding: '3px 8px', fontSize: '11px' }}
                                 >
@@ -3276,10 +3274,6 @@ export default function StudentDashboard() {
                                     )}
                                     <button
                                       type="button" onClick={() => handleDownloadFile(att)}
-                                    <a 
-                                      href={`/api/submissions/file?path=${encodeURIComponent(att.filepath)}`}
-                                      target="_blank"
-                                      rel="noreferrer"
                                       style={{ color: 'var(--neon-cyan)', textDecoration: 'underline', fontWeight: '500', wordBreak: 'break-all' }}
                                     >
                                       {att.original_filename}

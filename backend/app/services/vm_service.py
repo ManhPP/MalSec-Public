@@ -1087,7 +1087,7 @@ def control_student_vm(
             return {"success": False, "message": "Hành động không hợp lệ"}
     except Exception as e:
         logger.error(f"[VM_ORCHESTRATION] CONTROL_ERROR on VMID {vmid} ({action}): {e}", exc_info=True)
-        return {"success": False, "message": f"Lỗi thao tác máy ảo {vmid}: {str(e)}"}
+        return {"success": False, "message": "Không thể hoàn tất thao tác máy ảo"}
 
 
 def stop_scoped_student_vms(student_usernames: set[str], *, lab_ids: set[int] | None) -> int:
@@ -1157,7 +1157,7 @@ def clean_orphaned_student_vms(active_lab_ids: List[int]) -> Dict[str, Any]:
                     name = next((vm.get("name", "") for vm in resources if int(vm.get("vmid", -1)) == vmid), "")
                     purged.append({"vmid": vmid, "name": name, "lab_id": lab_id})
             except Exception as exc:
-                failed.append({"group_id": group["id"], "name": group["name"], "error": str(exc)})
+                failed.append({"group_id": group["id"], "name": group["name"], "error": "Không thể xóa nhóm máy ảo"})
         return {
             "success": True,
             "message": f"Đã dọn dẹp thành công {len(purged)} máy ảo mồ côi." if purged else "Không phát hiện máy ảo mồ côi nào cần dọn dẹp.",
@@ -1165,7 +1165,7 @@ def clean_orphaned_student_vms(active_lab_ids: List[int]) -> Dict[str, Any]:
         }
     except Exception as e:
         logger.error(f"[ORPHAN_CLEANUP] Failed to scan or clean orphaned VMs: {e}", exc_info=True)
-        return {"success": False, "message": f"Lỗi quét máy ảo: {str(e)}", "purged_count": 0, "details": []}
+        return {"success": False, "message": "Không thể quét máy ảo", "purged_count": 0, "details": []}
 
 
 def delete_lab_groups(lab_id: int) -> None:

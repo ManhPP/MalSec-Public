@@ -1042,6 +1042,11 @@ export default function InstructorDashboard() {
       return
     }
 
+    const csvCell = (value) => {
+      if (typeof value !== 'string') return value == null ? '' : String(value)
+      const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(value) ? "'" + value : value
+      return `"${safe.replace(/"/g, '""')}"`
+    }
     let headers = []
     let csvLines = []
 
@@ -1056,26 +1061,26 @@ export default function InstructorDashboard() {
         'Ho va Ten',
         'Email',
         'Tong so lab da nop',
-        ...visibleTags.map(t => `"${t.replace(/"/g, '""')}"`),
+        ...visibleTags,
         'Diem trung binh (GPA)'
       ]
-      csvLines.push(headers.join(','))
+      csvLines.push(headers.map(csvCell).join(','))
 
       filteredRows.forEach((row, idx) => {
         const line = [
           idx + 1,
-          `"${row.username}"`,
-          `"${row.full_name.replace(/"/g, '""')}"`,
-          `"${row.email || ''}"`,
+          row.username,
+          row.full_name,
+          row.email || '',
           row.completed_labs,
           ...visibleTags.map(t => {
             const tg = row.tag_grades?.[t]
-            if (!tg || tg.average_score === null) return '0'
+            if (!tg || tg.average_score === null) return 0
             return tg.average_score
           }),
           row.average_score !== null && row.average_score !== undefined ? row.average_score : 0
         ]
-        csvLines.push(line.join(','))
+        csvLines.push(line.map(csvCell).join(','))
       })
     } else {
       if (!visibleLabs || visibleLabs.length === 0) {
@@ -1090,27 +1095,27 @@ export default function InstructorDashboard() {
         'So lab da nop',
         ...visibleLabs.map(l => {
           const tagInfo = l.grade_tag ? ` [${l.grade_tag}]` : ''
-          return `"${(l.title + tagInfo).replace(/"/g, '""')}"`
+          return l.title + tagInfo
         }),
         'Diem trung binh (GPA)'
       ]
-      csvLines.push(headers.join(','))
+      csvLines.push(headers.map(csvCell).join(','))
 
       filteredRows.forEach((row, idx) => {
         const line = [
           idx + 1,
-          `"${row.username}"`,
-          `"${row.full_name.replace(/"/g, '""')}"`,
-          `"${row.email || ''}"`,
+          row.username,
+          row.full_name,
+          row.email || '',
           row.completed_labs,
           ...visibleLabs.map(l => {
             const g = row.grades[String(l.id)]
-            if (!g || g.final_score === null) return '0'
+            if (!g || g.final_score === null) return 0
             return g.final_score
           }),
           row.average_score !== null && row.average_score !== undefined ? row.average_score : 0
         ]
-        csvLines.push(line.join(','))
+        csvLines.push(line.map(csvCell).join(','))
       })
     }
 
@@ -1404,12 +1409,6 @@ export default function InstructorDashboard() {
     const url = previewDoc?.url
     return () => { if (url) URL.revokeObjectURL(url) }
   }, [previewDoc?.url])
-  const handleOpenDocPreview = async (attachment) => {
-    if (!attachment || !attachment.filepath) return
-    const fileUrl = `/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`
-    const filename = attachment.original_filename || 'document'
-    const ext = filename.split('.').pop().toLowerCase()
-
   const handleDownloadFile = async (attachment) => {
     try {
       await downloadFile(submissionFileUrl(attachment.filepath, true), attachment.original_filename || attachment.filename)
@@ -5632,8 +5631,6 @@ export default function InstructorDashboard() {
                                   )}
                                   <button
                                     type="button" onClick={() => handleDownloadFile(attachment)}
-                                  <a 
-                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                     className="btn btn-secondary" 
                                     style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
                                   >
@@ -5728,11 +5725,6 @@ export default function InstructorDashboard() {
                                             alt="Screenshot" 
                                             style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
                                             onClick={() => handleOpenDocPreview(attachment)}
-                                          <img 
-                                            src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`} 
-                                            alt="Screenshot" 
-                                            style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
-                                            onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`, '_blank')}
                                           />
                                         </div>
                                       ) : ext === 'zip' ? (
@@ -5748,8 +5740,6 @@ export default function InstructorDashboard() {
                                           <div style={{ marginTop: '8px' }}>
                                             <button
                                               type="button" onClick={() => handleDownloadFile(attachment)}
-                                            <a 
-                                              href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                               className="btn btn-secondary" 
                                               style={{ padding: '5px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                                             >
@@ -5774,8 +5764,6 @@ export default function InstructorDashboard() {
                                           {/* RAW DOWNLOAD BUTTON */}
                                           <button
                                             type="button" onClick={() => handleDownloadFile(attachment)}
-                                          <a 
-                                            href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                             className="btn btn-secondary" 
                                             style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
                                           >
@@ -6232,11 +6220,6 @@ export default function InstructorDashboard() {
                                                     alt="Screenshot" 
                                                     style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
                                                     onClick={() => handleOpenDocPreview(attachment)}
-                                                  <img 
-                                                    src={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`} 
-                                                    alt="Screenshot" 
-                                                    style={{ maxWidth: '100%', maxHeight: '350px', borderRadius: '4px', border: '1px solid #374151', cursor: 'zoom-in' }} 
-                                                    onClick={() => window.open(`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`, '_blank')}
                                                   />
                                                 </div>
                                               ) : ext === 'zip' ? (
@@ -6251,8 +6234,6 @@ export default function InstructorDashboard() {
                                                   <div style={{ marginTop: '8px' }}>
                                                     <button
                                                       type="button" onClick={() => handleDownloadFile(attachment)}
-                                                    <a 
-                                                      href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                                       className="btn btn-secondary" 
                                                       style={{ padding: '5px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                                                     >
@@ -6275,8 +6256,6 @@ export default function InstructorDashboard() {
 
                                                   <button
                                                     type="button" onClick={() => handleDownloadFile(attachment)}
-                                                  <a 
-                                                    href={`/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}&download=true`} 
                                                     className="btn btn-secondary" 
                                                     style={{ padding: '6px 12px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
                                                   >

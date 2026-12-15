@@ -5,7 +5,8 @@ from app.database import get_db
 from app.models import User, Class, AuditLog
 from app.schemas import UserOut, UserCreate, UserUpdate
 from app.security import require_admin, require_lecturer, get_current_user, get_password_hash
-from app.request_utils import get_client_ip
+from app.request_utils import get_client_ip, current_request_id
+from app.logging_config import logger
 from app.services.session_service import lock_user, revoke_sessions, cleanup_user
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -156,7 +157,8 @@ def update_user(
         try:
             stop_scoped_student_vms({user.username}, lab_ids=None)
         except VMProvisionError as exc:
-            raise HTTPException(status_code=502, detail=f"Tài khoản đã bị vô hiệu hóa. {exc}") from exc
+            logger.exception("update_user failed | ReqID: %s", current_request_id())
+            raise HTTPException(status_code=502, detail="Tài khoản đã bị vô hiệu hóa. Không thể dừng máy ảo; vui lòng thử lại.") from exc
     
     return user
 

@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import zipfile
 import shutil
@@ -36,33 +37,21 @@ def get_my_submission(
     ).first()
 
 def _get_student_lab_deadline(lab: Lab, username: str) -> datetime:
-    """Lấy thời hạn cuối cùng của sinh viên cho bài lab (tính cả gia hạn cá nhân nếu có, đảm bảo offset-naive theo giờ server/Việt Nam)"""
+    """Hạn hiệu lực theo giờ Việt Nam, gồm gia hạn cá nhân nếu có."""
+    from datetime import timezone
+    local_zone = timezone(timedelta(hours=7))
     deadline = lab.deadline
-    if deadline and deadline.tzinfo is not None:
-        deadline = deadline.replace(tzinfo=None)
-
-    individual_deadline_str = (lab.individual_extensions or {}).get(username)
-    if individual_deadline_str:
+    if deadline.tzinfo is not None:
+        deadline = deadline.astimezone(local_zone).replace(tzinfo=None)
+    extension = (lab.individual_extensions or {}).get(username)
+    if extension:
         try:
-            cleaned_str = str(individual_deadline_str).strip()
-            # Nếu kết thúc bằng Z hoặc +00:00 (chuỗi UTC từ frontend ISO)
-            if cleaned_str.endswith("Z") or "+00:00" in cleaned_str:
-                iso_clean = cleaned_str.replace("Z", "+00:00")
-                parsed_dt = datetime.fromisoformat(iso_clean)
-                # Chuyển đổi từ UTC sang giờ Việt Nam (+7 giờ) rồi bỏ tzinfo
-                vn_dt = parsed_dt + timedelta(hours=7)
-                deadline = vn_dt.replace(tzinfo=None)
-            else:
-                # Chuỗi local ISO dạng 'YYYY-MM-DDTHH:MM[:SS]'
-                parsed_dt = datetime.fromisoformat(cleaned_str)
-                if parsed_dt.tzinfo is not None:
-                    # Nếu có timezone khác, đưa về timestamp rồi lấy localtime
-                    deadline = parsed_dt.astimezone().replace(tzinfo=None)
-                else:
-                    deadline = parsed_dt
-        except Exception:
+            parsed = datetime.fromisoformat(str(extension).strip().replace("Z", "+00:00"))
+            deadline = parsed.astimezone(local_zone).replace(tzinfo=None) if parsed.tzinfo else parsed
+        except (TypeError, ValueError):
             pass
     return deadline
+
 
 def _attachment_field_ids(attachments) -> set:
     """Tập field_id đang có ít nhất một tệp đính kèm."""
@@ -90,7 +79,7 @@ def _find_missing_required_fields(lab: Lab, submission: Submission) -> List[str]
     """Kiểm tra phía server các trường bắt buộc (required) của form bài lab.
     - Trường text/textarea/select: phải có giá trị khác rỗng.
     - Trường file: phải có ít nhất một tệp trong file_attachments cùng field_id."""
-    answers = submission.answers or {}
+    answers = submission.answers if isinstance(submission.answers, dict) else {}
     attached = _attachment_field_ids(submission.file_attachments)
     missing = []
     for field in (lab.form_fields or []):
@@ -101,19 +90,15 @@ def _find_missing_required_fields(lab: Lab, submission: Submission) -> List[str]
             ok = field_id in attached
         else:
             value = answers.get(field_id)
-            if isinstance(value, (list, tuple, set, dict)):
-                ok = len(value) > 0
-            else:
-                ok = value is not None and str(value).strip() != ""
+            ok = isinstance(value, str) and bool(value.strip())
         if not ok:
             missing.append(str(field.get("label") or field_id))
     return missing
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-
 def _csv_safe(value: Any) -> Any:
     """Trung hòa ô CSV có thể bị Excel/LibreOffice hiểu là công thức (CSV/Formula Injection)."""
-    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n"))
+                                   or value.lstrip().startswith(("=", "+", "-", "@"))):
         return "'" + value
     return value
 
@@ -147,6 +132,11 @@ def save_draft(
     answers = payload.get("answers", {})
     if not isinstance(answers, dict):
         raise HTTPException(status_code=400, detail="Dữ liệu answers không hợp lệ")
+
+    for field in lab.form_fields or []:
+        field_id = field.get("id")
+        if field.get("type") != "file" and field_id in answers and not isinstance(answers[field_id], str):
+            raise HTTPException(status_code=400, detail=f"Câu trả lời cho trường {field_id} phải là chuỗi")
 
     # Trường kiểu file chỉ được cập nhật qua API upload/xóa tệp
     answers = _sync_file_answers(lab, answers, submission.file_attachments if submission else [])
@@ -251,7 +241,7 @@ def upload_submission_file(
     field_file_names = [
         a["original_filename"] for a in current_attachments if a.get("field_id") == field_id
     ]
-    current_answers = dict(submission.answers or {})
+    current_answers = dict(submission.answers) if isinstance(submission.answers, dict) else {}
     current_answers[field_id] = ", ".join(field_file_names)
     submission.answers = current_answers
     
@@ -298,14 +288,14 @@ def delete_submission_attachment(
     if len(updated_attachments) == len(current_attachments):
         raise HTTPException(status_code=404, detail="Không tìm thấy tệp đính kèm cần xóa")
 
-    # Xóa tệp vật lý trên đĩa nếu tồn tại trong UPLOAD_DIR
+    # Kiểm tra containment trước khi thay đổi metadata hoặc xóa tệp.
+    normalized_path = FileService.resolve_upload_path(filepath)
     try:
-        normalized_path = os.path.abspath(filepath)
-        normalized_upload_dir = os.path.abspath(settings.UPLOAD_DIR)
-        if normalized_path.startswith(normalized_upload_dir) and os.path.exists(normalized_path):
+        if os.path.isfile(normalized_path):
             os.remove(normalized_path)
-    except Exception as err:
-        logger.warning(f"Error removing physical attachment file: {err}")
+    except OSError:
+        logger.exception("Error removing physical attachment file")
+        raise HTTPException(status_code=500, detail="Không thể xóa tệp đính kèm")
 
     submission.file_attachments = updated_attachments
     
@@ -313,7 +303,7 @@ def delete_submission_attachment(
     remaining_names = [
         a["original_filename"] for a in updated_attachments if a.get("field_id") == field_id
     ]
-    current_answers = dict(submission.answers or {})
+    current_answers = dict(submission.answers) if isinstance(submission.answers, dict) else {}
     if remaining_names:
         current_answers[field_id] = ", ".join(remaining_names)
     else:
@@ -672,12 +662,14 @@ def bulk_download_submissions(
 
     zip_buffer = BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        used_names = set()
         for sub in submissions:
             student = db.query(User).filter(User.id == sub.student_id).first()
             if not student:
                 continue
 
-            student_folder = f"{student.username}_{student.full_name.replace(' ', '_')}"
+            student_name = re.sub(r'[\x00-\x1f\x7f/\\:]', '_', f"{student.username}_{student.full_name}")
+            student_folder = f"{student.id}_{student_name.strip(' .')[:120]}"
 
             # 1. Tạo file báo cáo text/tự luận của sinh viên
             report_content = f"BÁO CÁO KẾT QUẢ THỰC HÀNH LAB: {lab.title}\n"
@@ -689,17 +681,33 @@ def bulk_download_submissions(
             for field in lab.form_fields:
                 field_id = field.get("id")
                 label = field.get("label", "")
-                answer = sub.answers.get(field_id, "")
+                answers = sub.answers if isinstance(sub.answers, dict) else {}
+                answer = answers.get(field_id, "")
+                if not isinstance(answer, str):
+                    answer = ""
                 report_content += f"** {label} **\n{answer}\n\n"
 
             zf.writestr(f"{student_folder}/Bao_cao_tong_hop.txt", report_content)
 
             # 2. Đóng gói các file đính kèm của sinh viên đó vào thư mục tương ứng
-            for attachment in sub.file_attachments:
-                filepath = attachment.get("filepath")
-                original_filename = attachment.get("original_filename")
-                if filepath and os.path.exists(filepath):
-                    zf.write(filepath, f"{student_folder}/files/{original_filename}")
+            for attachment in sub.file_attachments or []:
+                try:
+                    filepath = FileService.resolve_upload_path(attachment.get("filepath"))
+                except HTTPException:
+                    logger.warning("[BULK_DOWNLOAD] Skipped attachment outside uploads for submission %s", sub.id)
+                    continue
+                if not os.path.isfile(filepath):
+                    continue
+                original_filename = str(attachment.get("original_filename") or "file").replace("\\", "/").rsplit("/", 1)[-1]
+                original_filename = re.sub(r'[\x00-\x1f\x7f:]', '_', original_filename).strip(' .') or "file"
+                stem, ext = os.path.splitext(original_filename)
+                archive_name = f"{student_folder}/files/{original_filename}"
+                suffix = 2
+                while archive_name.casefold() in used_names:
+                    archive_name = f"{student_folder}/files/{stem}_{suffix}{ext}"
+                    suffix += 1
+                used_names.add(archive_name.casefold())
+                zf.write(filepath, archive_name)
 
     zip_buffer.seek(0)
     response = StreamingResponse(
@@ -728,18 +736,11 @@ def get_submission_file(
     db: Session = Depends(get_db)
 ):
     """API để xem hoặc tải tệp đính kèm (Yêu cầu đăng nhập, chống Path Traversal)"""
-    # 1. Ngăn chặn Path Traversal
-    normalized_path = os.path.abspath(path)
-    normalized_upload_dir = os.path.abspath(settings.UPLOAD_DIR)
-    
-    if not normalized_path.startswith(normalized_upload_dir):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Truy cập bị từ chối: Đường dẫn không hợp lệ"
-        )
-        
+    # 1. Kiểm tra containment, bao gồm đích symlink.
+    normalized_path = FileService.resolve_upload_path(path)
+
     # 2. Kiểm tra sự tồn tại của tệp
-    if not os.path.exists(normalized_path):
+    if not os.path.isfile(normalized_path):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Tệp tin không tồn tại trên hệ thống"
