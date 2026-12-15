@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File
 from sqlalchemy.orm import Session
 from typing import List, Dict, Any
 from io import StringIO
@@ -7,10 +7,9 @@ from app.database import get_db
 from app.models import User, Class, AuditLog, user_class_association, VmToolFile
 from app.schemas import AuditLogOut, UserOut, VmToolApproval
 from app.security import require_admin, get_password_hash
-from app.config import settings
 from app.logging_config import logger
 from app.request_utils import get_client_ip, current_request_id
-from app.password_policy import validate_password
+from app.password_policy import generate_initial_password
 
 router = APIRouter(prefix="/admin", tags=["Admin Operations"])
 
@@ -25,6 +24,7 @@ def get_audit_logs(
 @router.post("/users/import", response_model=Dict[str, Any])
 def import_students_csv(
     request: Request,
+    response: Response,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin)
@@ -36,13 +36,6 @@ def import_students_csv(
     """
     if not file.filename.endswith('.csv'):
         raise HTTPException(status_code=400, detail="Only .csv files are allowed")
-
-    # Kiểm tra cấu hình trước khi tạo bất kỳ user hoặc lớp nào.
-    try:
-        validate_password(settings.DEFAULT_STUDENT_PASSWORD)
-    except ValueError as exc:
-        logger.exception("import_students_csv failed | ReqID: %s", current_request_id())
-        raise HTTPException(status_code=400, detail="Không thể hoàn tất thao tác với kho công cụ. Vui lòng thử lại.") from exc
 
     try:
         content = file.file.read().decode('utf-8-sig')
@@ -84,8 +77,11 @@ def import_students_csv(
             student = db.query(User).filter(User.username == username).first()
             is_new_student = False
 
+            initial_password = None
             if not student:
-                hashed_password = get_password_hash(settings.DEFAULT_STUDENT_PASSWORD)
+                # Mỗi tài khoản một mật khẩu riêng, chỉ trả về một lần trong response này (TC-104).
+                initial_password = generate_initial_password()
+                hashed_password = get_password_hash(initial_password)
                 student = User(
                     username=username,
                     password_hash=hashed_password,
@@ -111,7 +107,8 @@ def import_students_csv(
                     "full_name": full_name,
                     "email": email,
                     "class": class_name,
-                    "status": "Created & Enrolled" if is_new_student else "Existing & Enrolled"
+                    "status": "Created & Enrolled" if is_new_student else "Existing & Enrolled",
+                    **({"initial_password": initial_password} if initial_password else {}),
                 })
 
         log = AuditLog(
@@ -123,6 +120,7 @@ def import_students_csv(
         db.add(log)
         db.commit()
 
+        response.headers["Cache-Control"] = "no-store"  # response chứa mật khẩu khởi tạo
         return {
             "success": True,
             "message": f"Data import successful! Created {imported_count} new students, skipped {skipped_count} existing records, created {created_classes_count} classes.",

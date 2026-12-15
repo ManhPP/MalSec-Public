@@ -1,3 +1,4 @@
+import secrets
 import string
 
 
@@ -13,3 +14,14 @@ def validate_password(password: str) -> str:
             "a lowercase letter, a number and a special character."
         )
     return password
+
+
+def generate_initial_password(length: int = 16) -> str:
+    """Mật khẩu khởi tạo ngẫu nhiên, riêng cho từng tài khoản, luôn đạt validate_password (TC-104)."""
+    alphabet = string.ascii_letters + string.digits + "!@#$%^&*-_"
+    while True:
+        password = "".join(secrets.choice(alphabet) for _ in range(length))
+        try:
+            return validate_password(password)
+        except ValueError:
+            continue

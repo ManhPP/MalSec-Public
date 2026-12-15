@@ -738,6 +738,26 @@ export default function AdminDashboard() {
     }
   }
 
+  // Mật khẩu khởi tạo chỉ có trong kết quả import này; cho Admin tải về để phát cho sinh viên (TC-104)
+  const downloadInitialPasswords = () => {
+    const cell = (v) => {
+      const s = String(v ?? '')
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+      return `"${safe.replace(/"/g, '""')}"`
+    }
+    const rows = [['username', 'full_name', 'class', 'initial_password']]
+    for (const d of importResult?.details || []) {
+      if (d.initial_password) rows.push([d.username, d.full_name, d.class, d.initial_password])
+    }
+    const blob = new Blob(['\ufeff' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'malsec_initial_passwords.csv'
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
   // Bulk CSV User Import
   const handleImportCSV = async (e) => {
     e.preventDefault()
@@ -2839,6 +2859,12 @@ export default function AdminDashboard() {
                       {importResult.message}
                     </div>
                     
+                    {importResult.details?.some(d => d.initial_password) && (
+                      <div style={{ marginBottom: '12px', fontSize: '13px' }}>
+                        Mỗi tài khoản mới có mật khẩu khởi tạo riêng, chỉ hiển thị một lần. Tải về để gửi cho sinh viên.{' '}
+                        <button type="button" className="btn btn-secondary" onClick={downloadInitialPasswords}>Tải danh sách mật khẩu (CSV)</button>
+                      </div>
+                    )}
                     <h4 style={{ fontSize: '14px', marginBottom: '8px' }}>Detailed Import Logs:</h4>
                     <div style={{ maxHeight: '200px', overflowY: 'auto', border: '1px solid var(--border-color)', borderRadius: '6px' }}>
                       <table className="cyber-table" style={{ fontSize: '12.5px' }}>
@@ -2848,6 +2874,7 @@ export default function AdminDashboard() {
                             <th>Full Name</th>
                             <th>Email</th>
                             <th>Class</th>
+                            <th>Initial Password</th>
                             <th>Result</th>
                           </tr>
                         </thead>
@@ -2858,6 +2885,7 @@ export default function AdminDashboard() {
                               <td>{d.full_name}</td>
                               <td>{d.email || '—'}</td>
                               <td>{d.class}</td>
+                              <td style={{ fontFamily: 'var(--font-mono)' }}>{d.initial_password || '—'}</td>
                               <td style={{ color: d.status?.toLowerCase().includes('create') ? 'var(--neon-cyan)' : 'var(--neon-emerald)' }}>{d.status}</td>
                             </tr>
                           ))}

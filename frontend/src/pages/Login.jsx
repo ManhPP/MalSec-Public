@@ -277,6 +277,8 @@ export default function Login() {
   // Load remembered username from LocalStorage
   useEffect(() => {
     try {
+      // Bản cũ lưu mật khẩu (Base64) ở đây; xóa nếu còn sót trên trình duyệt (TC-013)
+      localStorage.removeItem('malsec_saved_password')
       const savedUser = localStorage.getItem('malsec_saved_username')
       if (savedUser) {
         setUsername(savedUser)
