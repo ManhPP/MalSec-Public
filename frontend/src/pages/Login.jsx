@@ -316,6 +316,13 @@ export default function Login() {
       return
     }
 
+    // Remember username only
+    if (rememberMe) {
+      localStorage.setItem('malsec_saved_username', username)
+    } else {
+      localStorage.removeItem('malsec_saved_username')
+    }
+
     setError('')
     setSubmitting(true)
 
@@ -341,11 +348,12 @@ export default function Login() {
       }
 
       // Store session in AuthContext
+      // JWT arrives as an HttpOnly cookie; only the non-secret profile is kept client-side.
       login({
         username: data.username,
         full_name: data.full_name,
         role: data.role
-      }, data.access_token)
+      })
 
       // Navigate by role
       if (data.role === 'admin') {

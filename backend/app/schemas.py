@@ -6,8 +6,7 @@ from app.password_policy import validate_password
 
 # --- TOKEN & LOGIN SCHEMAS ---
 class Token(BaseModel):
-    access_token: str
-    token_type: str
+    # JWT không trả trong JSON; trình duyệt nhận qua Set-Cookie HttpOnly.
     role: str
     full_name: str
     username: str
@@ -405,6 +404,9 @@ class AuditLogOut(BaseModel):
     target: Optional[str] = None
     ip_address: Optional[str] = None
     timestamp: datetime
+    result: Optional[str] = None
+    correlation_id: Optional[str] = None
+    actor_username: Optional[str] = None
 
     class Config:
         from_attributes = True

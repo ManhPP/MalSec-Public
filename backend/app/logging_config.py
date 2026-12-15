@@ -15,13 +15,34 @@ if hasattr(time, "tzset"):
 logger = logging.getLogger("malsec")
 
 
+def _clean_record(record, clean):
+    """Áp clean lên nội dung log. Giữ nguyên tuple args (chỉ làm sạch phần tử chuỗi) vì
+    AccessFormatter của uvicorn unpack đúng 5 args; xóa args làm mọi access log ném 'Logging error'."""
+    if isinstance(record.args, tuple) and record.args:
+        record.args = tuple(clean(a) if isinstance(a, str) else a for a in record.args)
+    else:
+        record.msg, record.args = clean(record.getMessage()), ()
+    return True
+
+
+def _redact_credentials(text):
+    text = re.sub(r'(?i)((?:token|data|GUAC_AUTH_TOKEN)=)[^&\s"\']+', r'\1[redacted]', text)
+    return re.sub(r'(/guacamole/api/tokens/)[^/?\s"\']+', r'\1[redacted]', text)
+
+
 class CredentialURLFilter(logging.Filter):
     def filter(self, record):
-        message = record.getMessage()
-        message = re.sub(r'(?i)((?:token|data|GUAC_AUTH_TOKEN)=)[^&\s"\']+', r'\1[redacted]', message)
-        message = re.sub(r'(/guacamole/api/tokens/)[^/?\s"\']+', r'\1[redacted]', message)
-        record.msg, record.args = message, ()
-        return True
+        return _clean_record(record, _redact_credentials)
+
+# CR/LF và ký tự điều khiển từ input (username, path đã decode %0a, tên file...) bị escape
+# để mỗi record luôn là đúng một dòng, không giả được event mới trong stdout/Loki (TC-096).
+_UNSAFE_LOG_CHARS = re.compile(r'[\x00-\x1f\x7f\x85\u2028\u2029]')
+
+
+class SingleLineFilter(logging.Filter):
+    def filter(self, record):
+        return _clean_record(record, lambda text: _UNSAFE_LOG_CHARS.sub(lambda m: repr(m.group())[1:-1], text))
+
 
 def setup_logging():
     """Configure structured logging for MalSec."""
@@ -37,6 +58,7 @@ def setup_logging():
     # Configure malsec logger
     logger.setLevel(logging.INFO)
     logger.addFilter(CredentialURLFilter())
+    logger.addFilter(SingleLineFilter())
     if not logger.handlers:
         logger.addHandler(handler)
         
@@ -46,6 +68,7 @@ def setup_logging():
     logging.getLogger("asyncio").setLevel(logging.WARNING)
     for name in ('uvicorn.access', 'uvicorn.error'):
         logging.getLogger(name).addFilter(CredentialURLFilter())
+        logging.getLogger(name).addFilter(SingleLineFilter())
     
     logger.info("[SYSTEM] MalSec Logging System initialized successfully.")
 

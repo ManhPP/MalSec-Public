@@ -3,14 +3,14 @@ import threading
 import secrets
 from collections import defaultdict
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.config import settings
 from app.models import User, UserSession, AuditLog
 from app.schemas import Token, LoginSchema, UserOut, PasswordChange, ProfileUpdate
-from app.security import verify_password, create_access_token, get_current_user, get_current_session, get_password_hash
+from app.security import verify_password, create_access_token, get_current_user, get_current_session, get_password_hash, AUTH_COOKIE, CSRF_COOKIE
 from app.request_utils import get_client_ip
 from app.logging_config import logger
 from app.services.session_service import lock_user, get_active_session, revoke_sessions, cleanup_user, token_hash
@@ -22,6 +22,7 @@ class LoginRateLimiter:
         self.max_user_ip_attempts = max_user_ip_attempts
         self.max_global_ip_attempts = max_global_ip_attempts
         self.window_seconds = window_seconds
+        self.max_tracked_keys = 10000
         self._user_ip_failures = defaultdict(list)
         self._global_ip_failures = defaultdict(list)
         self._lock = threading.Lock()
@@ -53,9 +54,17 @@ class LoginRateLimiter:
 
             return False, ""
 
+    def _prune(self, now: float):
+        # Khóa IP/username giả mạo không được làm bộ nhớ tăng mãi.
+        for bucket in (self._global_ip_failures, self._user_ip_failures):
+            for key in [k for k, v in bucket.items() if not self._cleanup(v, now)]:
+                del bucket[key]
+
     def record_failure(self, ip: str, username: str):
         now = time.time()
         with self._lock:
+            if len(self._global_ip_failures) + len(self._user_ip_failures) > self.max_tracked_keys:
+                self._prune(now)
             user_key = username.lower().strip() if username else ""
             pair_key = f"{ip}:{user_key}"
             self._global_ip_failures[ip].append(now)
@@ -75,11 +84,40 @@ login_limiter = LoginRateLimiter(max_user_ip_attempts=10, max_global_ip_attempts
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
+def lock_verified_user(db: Session, user: User) -> None:
+    """Khóa user đến hết transaction; mật khẩu vừa kiểm phải vẫn là mật khẩu hiện tại
+    để không xen kẽ với đổi/reset mật khẩu."""
+    still_current = db.query(User.id).filter(
+        User.id == user.id, User.password_hash == user.password_hash
+    ).with_for_update().first()
+    if still_current is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def set_auth_cookies(response: Response, access_token: str, csrf_token: str) -> None:
+    """JWT chỉ nằm trong cookie HttpOnly; cookie CSRF đọc được để FE gửi lại qua header."""
+    max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    common = {"max_age": max_age, "secure": settings.AUTH_COOKIE_SECURE, "samesite": "strict"}
+    response.set_cookie(AUTH_COOKIE, access_token, path="/api", httponly=True, **common)
+    response.set_cookie(CSRF_COOKIE, csrf_token, path="/", httponly=False, **common)
+
+
+def clear_auth_cookies(response: Response) -> None:
+    common = {"secure": settings.AUTH_COOKIE_SECURE, "samesite": "strict"}
+    response.delete_cookie(AUTH_COOKIE, path="/api", httponly=True, **common)
+    response.delete_cookie(CSRF_COOKIE, path="/", **common)
+
+
 @router.post("/login", response_model=Token)
-def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_db)):
-    """User authentication endpoint returning JWT access token with diagnostic logging."""
+def login(login_data: LoginSchema, request: Request, response: Response, db: Session = Depends(get_db)):
+    """Đăng nhập: JWT trả qua Set-Cookie HttpOnly; Secure; SameSite=Strict, không nằm trong JSON."""
     cleaned_username = login_data.username.strip() if login_data.username else ""
     client_ip = get_client_ip(request)
+    request.state.login_username = cleaned_username  # để handler 401/403/429 ghi audit login_failed (TC-099)
 
     # 1. Rate Limiting Check
     is_limited, limit_reason = login_limiter.check_rate_limit(client_ip, cleaned_username)
@@ -94,8 +132,9 @@ def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_d
         )
 
     # 2. Find user in database
-    # Giữ khóa đến khi lưu session để không xen kẽ với reset mật khẩu.
-    user = db.query(User).filter(User.username.ilike(cleaned_username)).with_for_update().first()
+    # Chưa khóa hàng user ở đây: bcrypt chậm, giữ khóa trong lúc băm làm mọi lần đăng nhập
+    # (kể cả của chủ tài khoản) xếp hàng sau tải sai mật khẩu (TC-094). Khóa sau, ngay trước khi tạo session.
+    user = db.query(User).filter(User.username.ilike(cleaned_username)).first()
     if not user:
         login_limiter.record_failure(client_ip, cleaned_username)
         logger.warning(
@@ -145,10 +184,12 @@ def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_d
             )
     
     # Tạo JWT và lưu phiên đăng nhập trong cùng transaction đang khóa user.
+    lock_verified_user(db, user)
     session_id = secrets.token_hex(16)
+    csrf_token = secrets.token_urlsafe(32)
     expires_at = (datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)).replace(microsecond=0)
     access_token = create_access_token(
-        data={"sub": user.username, "role": user.role, "sid": session_id, "exp": expires_at}
+        data={"sub": user.username, "role": user.role, "sid": session_id, "csrf": csrf_token, "exp": expires_at}
     )
     db.add(UserSession(
         id=session_id,
@@ -171,9 +212,8 @@ def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_d
     logger.info(
         f"[AUTH_SUCCESS] Login SUCCESS: User '{user.username}' (UserID: {user.id}, Role: {user.role}) | IP: {client_ip}"
     )
+    set_auth_cookies(response, access_token, csrf_token)
     return {
-        "access_token": access_token,
-        "token_type": "bearer",
         "role": user.role,
         "full_name": user.full_name,
         "username": user.username,
@@ -185,6 +225,7 @@ def login(login_data: LoginSchema, request: Request, db: Session = Depends(get_d
 def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     cleaned_username = form_data.username.strip() if form_data.username else ""
     client_ip = get_client_ip(request)
+    request.state.login_username = cleaned_username
 
     is_limited, limit_reason = login_limiter.check_rate_limit(client_ip, cleaned_username)
     if is_limited:
@@ -197,8 +238,8 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
             headers={"Retry-After": "300"}
         )
 
-    # Giữ khóa đến khi lưu session, giống JSON Login.
-    user = db.query(User).filter(User.username.ilike(cleaned_username)).with_for_update().first()
+    # Khóa sau bước kiểm mật khẩu, giống JSON Login.
+    user = db.query(User).filter(User.username.ilike(cleaned_username)).first()
     if not user:
         login_limiter.record_failure(client_ip, cleaned_username)
         logger.warning(f"[AUTH_FAILED] [SWAGGER] USER_NOT_FOUND: Username='{cleaned_username}'")
@@ -236,6 +277,7 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
                 detail="Lớp học của bạn đang tạm thời bị chặn truy cập để phục vụ thi/bảo trì hệ thống."
             )
 
+    lock_verified_user(db, user)
     session_id = secrets.token_hex(16)
     expires_at = (datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)).replace(microsecond=0)
     access_token = create_access_token(
@@ -247,12 +289,19 @@ def swagger_login(request: Request, form_data: OAuth2PasswordRequestForm = Depen
         token_hash=token_hash(access_token),
         expires_at=expires_at
     ))
+    db.add(AuditLog(
+        user_id=user.id,
+        action="login",
+        target=f"User {user.username} logged in successfully (swagger-login)",
+        ip_address=client_ip
+    ))
     db.commit()
     login_limiter.reset_on_success(client_ip, cleaned_username)
     return {"access_token": access_token, "token_type": "bearer"}
 
 @router.post("/logout")
 def logout(
+    response: Response,
     db: Session = Depends(get_db),
     current_session: UserSession = Depends(get_current_session)
 ):
@@ -260,6 +309,7 @@ def logout(
     lock_user(db, current_session.user_id)
     revoke_sessions(db, current_session.user_id, current_session.id)
     db.commit()
+    clear_auth_cookies(response)
     # Retry is safe: LMS revocation is already durable even if Guacamole is down.
     try:
         cleanup_user(current_session.user_id)
@@ -305,6 +355,7 @@ def update_profile(
 def change_password(
     payload: PasswordChange,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     current_session: UserSession = Depends(get_current_session)
@@ -321,6 +372,7 @@ def change_password(
     current_user.password_hash = get_password_hash(payload.new_password)
     revoke_sessions(db, current_user.id)
     db.commit()
+    clear_auth_cookies(response)
     try:
         cleanup_user(current_user.id)
     except HTTPException:

@@ -65,6 +65,8 @@ class Settings:
         self.ACCESS_TOKEN_EXPIRE_MINUTES = _required_int(
             "ACCESS_TOKEN_EXPIRE_MINUTES", minimum=1
         )
+        # Cookie phiên luôn Secure; chỉ đặt false khi thử qua HTTP không phải localhost.
+        self.AUTH_COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "true").strip().lower() != "false"
 
         # Initial deployment seed. These values are only used for an empty database.
         self.INITIAL_ADMIN_USERNAME = _required_env("INITIAL_ADMIN_USERNAME")

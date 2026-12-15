@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
 from typing import Optional
 import hashlib
+import hmac
+import threading
 from jose import jwt, JWTError
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
@@ -14,15 +16,48 @@ from app.schemas import TokenData
 # Cấu hình mã hóa mật khẩu sử dụng bcrypt
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-# Cấu hình OAuth2
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login")
+# Cấu hình OAuth2 (Swagger/script vẫn dùng header Bearer; trình duyệt dùng cookie HttpOnly)
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/swagger-login", auto_error=False)
+
+# JWT của trình duyệt nằm trong cookie HttpOnly để mã JS bên thứ ba không đọc được (TC-091).
+AUTH_COOKIE = "malsec_session"
+# Double-submit CSRF: cookie đọc được + header, giá trị được ký trong claim "csrf" của JWT.
+CSRF_COOKIE = "malsec_csrf"
+CSRF_HEADER = "X-CSRF-Token"
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def request_token(request: Request, bearer: Optional[str] = None) -> tuple[Optional[str], bool]:
+    """Trả về (token, lấy_từ_cookie). Header Authorization được ưu tiên cho Swagger/script."""
+    if bearer is None:
+        authorization = request.headers.get("Authorization") or ""
+        if authorization.startswith("Bearer "):
+            bearer = authorization.partition(" ")[2].strip()
+    if bearer:
+        return bearer, False
+    return request.cookies.get(AUTH_COOKIE), True
+
+# bcrypt tốn CPU: giới hạn số phép kiểm mật khẩu chạy cùng lúc để tải đăng nhập
+# (kể cả khi kẻ tấn công né giới hạn theo IP) không chiếm hết CPU/threadpool (TC-094).
+PASSWORD_CHECK_SLOTS = 4
+PASSWORD_CHECK_WAIT_SECONDS = 3
+_password_check_slots = threading.BoundedSemaphore(PASSWORD_CHECK_SLOTS)
+
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Kiểm tra mật khẩu khớp với mã băm"""
+    """Kiểm tra mật khẩu khớp với mã băm; trả 503 khi hệ thống xác thực đang quá tải."""
+    if not _password_check_slots.acquire(timeout=PASSWORD_CHECK_WAIT_SECONDS):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is busy. Please try again in a few seconds.",
+            headers={"Retry-After": "5"},
+        )
     try:
         return pwd_context.verify(plain_password, hashed_password)
     except Exception:
         return False
+    finally:
+        _password_check_slots.release()
 
 def get_password_hash(password: str) -> str:
     """Băm mật khẩu sử dụng bcrypt"""
@@ -37,7 +72,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 
-def _authenticate_token(token: str, db: Session) -> UserSession:
+def _authenticate_token(token: str, db: Session, request: Optional[Request] = None, from_cookie: bool = False) -> UserSession:
     """Apply the same JWT profile and account checks to every authentication path."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -61,6 +96,16 @@ def _authenticate_token(token: str, db: Session) -> UserSession:
         token_data = TokenData(username=username, role=role)
     except (JWTError, TypeError, ValueError, OverflowError):
         raise credentials_exception
+
+    # Cookie được trình duyệt tự gửi nên yêu cầu thay đổi trạng thái phải kèm header CSRF khớp JWT.
+    if from_cookie and request is not None and request.method not in SAFE_METHODS:
+        expected = payload.get("csrf")
+        provided = request.headers.get(CSRF_HEADER) or ""
+        if not isinstance(expected, str) or not expected or not hmac.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF token missing or invalid"
+            )
 
     user = db.query(User).filter(User.username == token_data.username).first()
     if user is None:
@@ -89,11 +134,13 @@ def _authenticate_token(token: str, db: Session) -> UserSession:
 
 
 def get_current_session(
-    token: str = Depends(oauth2_scheme),
+    request: Request,
+    bearer: Optional[str] = Depends(oauth2_scheme),
     db: Session = Depends(get_db)
 ) -> UserSession:
-    """Dependency lấy phiên đăng nhập hiện tại sau khi xác thực JWT và tài khoản."""
-    return _authenticate_token(token, db)
+    """Dependency lấy phiên đăng nhập hiện tại sau khi xác thực JWT (header hoặc cookie HttpOnly)."""
+    token, from_cookie = request_token(request, bearer)
+    return _authenticate_token(token, db, request, from_cookie)
 
 
 def get_current_user(current_session: UserSession = Depends(get_current_session)) -> User:
@@ -118,3 +165,26 @@ require_admin = RoleChecker(["admin"])
 require_lecturer = RoleChecker(["lecturer", "admin"])
 require_student = RoleChecker(["student"])
 require_any_user = RoleChecker(["admin", "lecturer", "student"])
+
+def get_current_user_flexible(request: Request, db: Session = Depends(get_db)) -> User:
+    """Dependency cho link tải/xem file: JWT từ header hoặc cookie HttpOnly.
+    Không còn nhận ?token= vì JWT trong URL lộ qua log, lịch sử và Referer."""
+    token, from_cookie = request_token(request)
+    return _authenticate_token(token, db, request, from_cookie).user
+
+class FlexibleRoleChecker:
+    """Flexible RBAC role checker dependency"""
+    def __init__(self, allowed_roles: list):
+        self.allowed_roles = allowed_roles
+
+    def __call__(self, current_user: User = Depends(get_current_user_flexible)) -> User:
+        if current_user.role not in self.allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access forbidden: Insufficient permissions"
+            )
+        return current_user
+
+require_lecturer_flexible = FlexibleRoleChecker(["lecturer", "admin"])
+require_any_user_flexible = FlexibleRoleChecker(["admin", "lecturer", "student"])
+

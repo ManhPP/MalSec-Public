@@ -69,12 +69,10 @@ const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
 
     setProfileLoading(true)
     try {
-      const token = localStorage.getItem('malsec_token')
       const res = await fetch('/api/auth/me', {
         method: 'PUT',
         headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           full_name: fullName.trim(),
@@ -120,12 +118,10 @@ const UserProfileModal = ({ isOpen, onClose, initialTab = 'profile' }) => {
 
     setPassLoading(true)
     try {
-      const token = localStorage.getItem('malsec_token')
       const res = await fetch('/api/auth/change-password', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           current_password: currentPassword,
@@ -539,35 +535,32 @@ export default function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
 
-  // Restore session and validate token against backend
+  // Restore session: JWT is in an HttpOnly cookie, so ask the backend whether it is still valid
   useEffect(() => {
     clearGuacamoleAuth()
+    // Older builds kept the JWT here; never leave a long-lived credential readable by scripts.
+    localStorage.removeItem('malsec_token')
     const storedUser = localStorage.getItem('malsec_user')
-    const token = localStorage.getItem('malsec_token')
 
     const validateSession = async () => {
-      if (storedUser && token) {
+      if (storedUser) {
         try {
           const parsed = JSON.parse(storedUser)
           setUser(parsed)
 
-          // Verify token validity with backend
-          const res = await fetch('/api/auth/me', {
-            headers: { 'Authorization': `Bearer ${token}` }
-          })
+          // Verify cookie session validity with backend
+          const res = await fetch('/api/auth/me')
           if (!res.ok) {
             // Token expired or invalid
             console.warn('Session token expired or invalid, logging out')
             sessionStorage.setItem('malsec_session_expired', 'Your session has expired. Please sign in again.')
             clearGuacamoleAuth()
             localStorage.removeItem('malsec_user')
-            localStorage.removeItem('malsec_token')
             setUser(null)
           }
         } catch (e) {
           clearGuacamoleAuth()
           localStorage.removeItem('malsec_user')
-          localStorage.removeItem('malsec_token')
           setUser(null)
         }
       }
@@ -585,13 +578,11 @@ export default function App() {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || ''
       // Ignore login endpoint 401s (wrong password should not trigger session expired banner)
       if (response.status === 401 && url.startsWith('/api/') && !url.includes('/api/auth/login') && !url.includes('/api/auth/swagger-login')) {
-        const token = localStorage.getItem('malsec_token')
-        if (token) {
+        if (localStorage.getItem('malsec_user')) {
           console.warn('[AUTH] 401 received from', url, '- terminating expired session')
           sessionStorage.setItem('malsec_session_expired', 'Your session has expired. Please sign in again.')
           clearGuacamoleAuth()
           localStorage.removeItem('malsec_user')
-          localStorage.removeItem('malsec_token')
           setUser(null)
           window.location.hash = '#/login'
         }
@@ -604,11 +595,10 @@ export default function App() {
     }
   }, [])
 
-  const login = (userData, token) => {
+  const login = (userData) => {
     clearGuacamoleAuth()
     sessionStorage.removeItem('malsec_session_expired')
     localStorage.setItem('malsec_user', JSON.stringify(userData))
-    localStorage.setItem('malsec_token', token)
     setUser(userData)
   }
 
@@ -616,26 +606,19 @@ export default function App() {
     clearGuacamoleAuth()
     sessionStorage.removeItem('malsec_session_expired')
     localStorage.removeItem('malsec_user')
-    localStorage.removeItem('malsec_token')
     setUser(null)
   }
 
   const logout = async () => {
-    const token = localStorage.getItem('malsec_token')
-    if (!token) {
-      endSession()
-      return
-    }
     const response = await fetch('/api/auth/logout', {
       method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}` },
       signal: AbortSignal.timeout(15000)
     })
     if (!response.ok && response.status !== 401) {
       throw new Error('Server logout failed. Your session has not been cleared; please retry.')
     }
     const result = response.ok ? await response.json() : null
-    if (localStorage.getItem('malsec_token') === token) endSession()
+    endSession()
     return result
   }
 

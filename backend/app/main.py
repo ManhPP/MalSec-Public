@@ -10,8 +10,11 @@ from app.models import User
 from app.security import get_password_hash
 from app.routers import auth, users, classes, labs, submissions, admin, configuration, semesters, messages, community, guacamole
 from app.logging_config import setup_logging, logger
-from app.request_utils import get_client_ip, extract_user_from_request
+from app.request_utils import get_client_ip, extract_user_from_request, request_ctx, verified_claims
+from app.audit import record_audit
+from starlette.concurrency import run_in_threadpool
 import threading
+import uuid
 from urllib.parse import parse_qsl, urlencode
 import re
 
@@ -46,6 +49,13 @@ for i in range(5):
             conn.execute(text("ALTER TABLE classes ADD COLUMN IF NOT EXISTS semester VARCHAR DEFAULT 'unknown';"))
             conn.execute(text("ALTER TABLE lab_vms ADD COLUMN IF NOT EXISTS is_exam_submission_vm BOOLEAN NOT NULL DEFAULT FALSE;"))
             conn.execute(text("ALTER TABLE classes ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE;"))
+            conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS result VARCHAR DEFAULT 'success';"))
+            conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS correlation_id VARCHAR;"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_logs_correlation_id ON audit_logs (correlation_id);"))
+            conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS actor_username VARCHAR;"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_username ON audit_logs (actor_username);"))
+            # Điền bù cho dòng cũ còn user_id; dòng đã bị SET NULL trước bản này thì không khôi phục được
+            conn.execute(text("UPDATE audit_logs a SET actor_username = u.username FROM users u WHERE a.user_id = u.id AND a.actor_username IS NULL;"))
             conn.execute(text("UPDATE classes SET semester = 'unknown' WHERE semester IS NULL;"))
             # Auto-seed semesters table from classes table if empty
             conn.execute(text("""
@@ -113,9 +123,16 @@ app.add_middleware(
 )
 
 
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# Request định kỳ của trình duyệt, không phải thao tác của người dùng: không ghi audit.
+AUDIT_SKIP_PATHS = re.compile(r"/vm-heartbeat$")
+
+
 @app.middleware("http")
 async def log_requests_middleware(request: Request, call_next):
     start_time = time.perf_counter()
+    ctx = {"id": uuid.uuid4().hex, "audited": False}
+    request_ctx.set(ctx)
     client_ip = get_client_ip(request)
     user_str = extract_user_from_request(request)
     path = re.sub(r'(/guacamole/api/tokens/)[^/]+', r'\1[redacted]', request.url.path)
@@ -133,7 +150,18 @@ async def log_requests_middleware(request: Request, call_next):
         if path == "/" and status_code == 200:
             return response
 
-        log_msg = f"[API] {status_code} | {method} {path}{query} | User: {user_str} | IP: {client_ip} | {duration_ms:.1f}ms"
+        response.headers["X-Request-ID"] = ctx["id"]
+
+        # Thao tác ghi thành công mà route chưa tự ghi AuditLog (sửa/xóa Lab, VM, xóa lớp...) vẫn có dấu vết.
+        if method in WRITE_METHODS and status_code < 400 and not ctx["audited"] and not AUDIT_SKIP_PATHS.search(path):
+            claims = verified_claims(request)
+            route_path = getattr(request.scope.get("route"), "path", path)
+            await run_in_threadpool(
+                record_audit, f"{method} {route_path}", f"{method} {path}{query}", client_ip, "success",
+                claims.get("sub") if claims else None,
+            )
+
+        log_msg = f"[API] {status_code} | {method} {path}{query} | User: {user_str} | IP: {client_ip} | {duration_ms:.1f}ms | ReqID: {ctx['id']}"
         if status_code >= 500:
             logger.error(log_msg)
         elif status_code >= 400:
@@ -164,6 +192,18 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     logger.warning(
         f"[API_ERROR] {exc.status_code} | {request.method} {request.url.path} | User: {user_str} | IP: {client_ip} | Reason: {exc.detail}"
     )
+    if exc.status_code in (401, 403, 429):
+        login_username = getattr(request.state, "login_username", None)
+        if login_username is not None:
+            action = "login_rate_limited" if exc.status_code == 429 else "login_failed"
+            result, username = "failure", login_username
+            target = f"username='{login_username[:100]}' | {exc.status_code} {exc.detail}"
+        else:
+            claims = verified_claims(request)
+            action = {401: "auth_denied", 403: "access_denied", 429: "rate_limited"}[exc.status_code]
+            result, username = "denied", (claims.get("sub") if claims else None)
+            target = f"{request.method} {request.url.path} | {exc.status_code} {exc.detail}"
+        await run_in_threadpool(record_audit, action, target, client_ip, result, username)
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
@@ -194,6 +234,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.error(
         f"[UNHANDLED] {request.method} {request.url.path} | User: {user_str} | IP: {client_ip} | {type(exc).__name__}: {exc}",
         exc_info=True
+    )
+    claims = verified_claims(request)
+    await run_in_threadpool(
+        record_audit, "server_error", f"{request.method} {request.url.path} | {type(exc).__name__}", client_ip,
+        "failure", claims.get("sub") if claims else None,
     )
     return JSONResponse(
         status_code=500,

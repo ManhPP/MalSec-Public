@@ -455,10 +455,8 @@ export default function StudentDashboard() {
   const acquireVmLease = async (labId) => {
     stopVmHeartbeat()
     const revision = vmLeaseRevisionRef.current
-    const token = localStorage.getItem('malsec_token')
     const res = await fetch(`/api/labs/${labId}/vm-lease`, {
       method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}` }
     })
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || 'Could not acquire VM access')
@@ -466,7 +464,7 @@ export default function StudentDashboard() {
       throw new Error('The lab workspace has been closed or replaced')
     }
 
-    const lease = { labId, token, generation: data.generation, heartbeatPending: false }
+    const lease = { labId, generation: data.generation, heartbeatPending: false }
     vmLeaseRef.current = lease
     updateVmLeaseExpiry(lease, data.expires_at)
     vmHeartbeatTimerRef.current = setInterval(async () => {
@@ -475,7 +473,7 @@ export default function StudentDashboard() {
       try {
         const heartbeatRes = await fetch(`/api/labs/${labId}/vm-heartbeat`, {
           method: 'POST',
-          headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ generation: lease.generation }),
           signal: AbortSignal.timeout(10000)
         })
@@ -504,7 +502,7 @@ export default function StudentDashboard() {
     try {
       await fetch(`/api/labs/${lease.labId}/vm-lease/release`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${lease.token}`, 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ generation: lease.generation }),
         signal: AbortSignal.timeout(10000)
       })
@@ -518,14 +516,13 @@ export default function StudentDashboard() {
     setVmLoading(true)
     setVmError('')
     setVmSessions([])
-    const token = localStorage.getItem('malsec_token')
     let lease
     try {
       lease = await acquireVmLease(labId)
       if (requestId !== vmRequestRef.current) return
       const res = await fetch(`/api/labs/${labId}/vm-session`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, 'X-VM-Lease': lease.generation }
+        headers: { 'X-VM-Lease': lease.generation }
       })
       
       const contentType = res.headers.get('content-type') || ''
@@ -558,11 +555,10 @@ export default function StudentDashboard() {
     if (!selectedLab || !vmInfo) return
     if (!confirm('Are you sure you want to revert this VM to a clean state?')) return
     setVmLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/vm-rollback?lab_vm_id=${activeLabVmId}`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, ...getVmLeaseHeaders() }
+        headers: { ...getVmLeaseHeaders() }
       })
       
       const contentType = res.headers.get('content-type') || ''
@@ -589,11 +585,10 @@ export default function StudentDashboard() {
     if (!selectedLab || !guacamoleUrl) return
     setScreenshotLoading(true)
     setScreenshotNotice('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/vm-screenshot?lab_vm_id=${activeLabVmId}`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, ...getVmLeaseHeaders() }
+        headers: { ...getVmLeaseHeaders() }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not capture VM screenshot')
@@ -609,7 +604,6 @@ export default function StudentDashboard() {
   const refreshSubmissionLab = async () => {
     // A teacher may have changed the source machine while this lab was open.
     const res = await fetch(`/api/labs/${selectedLab.id}`, {
-      headers: { Authorization: `Bearer ${localStorage.getItem('malsec_token')}` }
     })
     const lab = await res.json()
     if (!res.ok) throw new Error(lab.detail || 'Could not refresh the lab submission settings')
@@ -639,11 +633,10 @@ export default function StudentDashboard() {
 
     setExamSubmitting(true)
     setScreenshotNotice('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${lab.id}/vm-exam-submit`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, ...getVmLeaseHeaders() }
+        headers: { ...getVmLeaseHeaders() }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not submit exam from VM')
@@ -660,10 +653,8 @@ export default function StudentDashboard() {
   const autoSaveTimerRef = useRef(null)
 
   const fetchRuntimeConfig = async () => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/config/client', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) setRuntimeConfig(await res.json())
     } catch (err) {
@@ -676,13 +667,11 @@ export default function StudentDashboard() {
   const fetchStudentLabs = async () => {
     setLoading(true)
     setError('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       // Fetch classes for class metadata and grouping
       try {
         const clsRes = await fetch('/api/classes/', {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         if (clsRes.ok) {
           const clsData = await clsRes.json()
@@ -695,7 +684,6 @@ export default function StudentDashboard() {
       // Fetch semesters list for accurate current active term
       try {
         const semRes = await fetch('/api/semesters/', {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         if (semRes.ok) {
           const semData = await semRes.json()
@@ -706,7 +694,6 @@ export default function StudentDashboard() {
       }
 
       const res = await fetch('/api/labs/student/active', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (!res.ok) throw new Error('Unable to fetch your assigned lab list')
       const allLabs = await res.json()
@@ -717,7 +704,6 @@ export default function StudentDashboard() {
 
       for (const lab of allLabs) {
         const subRes = await fetch(`/api/submissions/lab/${lab.id}/my`, {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         
         let sub = null
@@ -832,14 +818,12 @@ export default function StudentDashboard() {
     if (!selectedLab || !canEditSubmission()) return
     
     setSaveStatus('Auto-saving draft in background...')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/submissions/lab/${selectedLab.id}/draft`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ answers: currentAnswers })
       })
@@ -877,12 +861,10 @@ export default function StudentDashboard() {
     setError('')
     setSelectedLab(lab)
     
-    const token = localStorage.getItem('malsec_token')
 
     try {
       // 1. Fetch current student submission/draft if exists
       const res = await fetch(`/api/submissions/lab/${lab.id}/my`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       
       const initialAnswers = {}
@@ -949,6 +931,8 @@ export default function StudentDashboard() {
     previewRequestRef.current?.abort()
     const controller = new AbortController()
     previewRequestRef.current = controller
+    if (!attachment || !attachment.filepath) return
+    const fileUrl = `/api/submissions/file?path=${encodeURIComponent(attachment.filepath)}`
     const filename = attachment.original_filename || attachment.filename || 'document'
     const ext = filename.split('.').pop().toLowerCase()
     const isCode = ['c', 'cpp', 'h', 'hpp', 'py', 'java', 'asm', 's', 'js', 'ts', 'html', 'css', 'json', 'sql', 'sh', 'ps1', 'rs', 'go', 'txt', 'log'].includes(ext)
@@ -1021,7 +1005,6 @@ export default function StudentDashboard() {
     setUploadingField(fieldId)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       let lastUploadedName = ''
@@ -1031,7 +1014,6 @@ export default function StudentDashboard() {
 
         const res = await fetch(`/api/submissions/lab/${selectedLab.id}/upload/${fieldId}`, {
           method: 'POST',
-          headers: { 'Authorization': `Bearer ${token}` },
           body: formData
         })
 
@@ -1045,7 +1027,6 @@ export default function StudentDashboard() {
 
       // Refresh submission detail & attachments
       const detailRes = await fetch(`/api/submissions/lab/${selectedLab.id}/my`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (detailRes.ok) {
         const sub = await detailRes.json()
@@ -1068,12 +1049,10 @@ export default function StudentDashboard() {
     if (!window.confirm('Are you sure you want to remove this attachment?')) return
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       const res = await fetch(`/api/submissions/lab/${selectedLab.id}/attachment/${fieldId}?filepath=${encodeURIComponent(filepath)}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Error deleting attachment')
@@ -1083,7 +1062,6 @@ export default function StudentDashboard() {
 
       // Refresh attachments list
       const detailRes = await fetch(`/api/submissions/lab/${selectedLab.id}/my`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (detailRes.ok) {
         const sub = await detailRes.json()
@@ -1143,7 +1121,6 @@ export default function StudentDashboard() {
     setActionLoading(true)
     setError('')
     setSuccess('')
-    const token = localStorage.getItem('malsec_token')
 
     try {
       if (submissionLab.is_exam_mode) {
@@ -1153,7 +1130,6 @@ export default function StudentDashboard() {
           headers: {
             'Content-Type': 'application/json',
             ...getVmLeaseHeaders(),
-            'Authorization': `Bearer ${token}`
           }
         })
         const data = await res.json()
@@ -1172,7 +1148,6 @@ export default function StudentDashboard() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
           },
           body: JSON.stringify({ answers })
         })
@@ -1193,10 +1168,8 @@ export default function StudentDashboard() {
 
   // --- EXTENSION REQUEST HANDLERS ---
   const fetchMyExtensionRequests = async (labId) => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${labId}/extension-requests`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setMyExtensionRequests(await res.json())
@@ -1217,13 +1190,11 @@ export default function StudentDashboard() {
     e.preventDefault()
     if (!extRequestReason.trim()) return
     setExtRequestLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/extension-request`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ reason: extRequestReason.trim() })
       })
@@ -1242,10 +1213,8 @@ export default function StudentDashboard() {
 
   // --- DIRECT MESSAGING (CHAT) HANDLERS ---
   const fetchAvailableRecipients = async () => {
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/messages/available-recipients', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setAvailableRecipients(await res.json())
@@ -1259,11 +1228,9 @@ export default function StudentDashboard() {
     setShowChatModal(true)
     setShowNewChatPicker(false)
     setSearchRecipientQuery('')
-    const token = localStorage.getItem('malsec_token')
     try {
       fetchAvailableRecipients()
       const res = await fetch('/api/messages/contacts', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const contactList = await res.json()
@@ -1292,10 +1259,8 @@ export default function StudentDashboard() {
   const selectContact = async (contact) => {
     setActiveContact(contact)
     setChatLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/messages/conversation/${contact.id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setChatMessages(await res.json())
@@ -1312,13 +1277,11 @@ export default function StudentDashboard() {
     if (!chatInput.trim() || !activeContact) return
     const content = chatInput.trim()
     setChatInput('')
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch('/api/messages/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
           recipient_id: activeContact.id,
@@ -1330,7 +1293,6 @@ export default function StudentDashboard() {
         setChatMessages(prev => [...prev, newMsg])
         // Refresh contact list
         const contactRes = await fetch('/api/messages/contacts', {
-          headers: { 'Authorization': `Bearer ${token}` }
         })
         if (contactRes.ok) setChatContacts(await contactRes.json())
       } else {
@@ -1343,11 +1305,8 @@ export default function StudentDashboard() {
   }
 
   const fetchUnreadCount = async () => {
-    const token = localStorage.getItem('malsec_token')
-    if (!token) return
     try {
       const res = await fetch('/api/messages/unread-count', {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         const data = await res.json()
@@ -1363,8 +1322,6 @@ export default function StudentDashboard() {
     fetchUnreadCount()
     const timer = setInterval(async () => {
       fetchUnreadCount()
-      const token = localStorage.getItem('malsec_token')
-      if (!token) return
 
       // If chat modal is currently open, silently refresh active conversation & contacts
       if (showChatModalRef.current) {
@@ -1372,7 +1329,6 @@ export default function StudentDashboard() {
         if (currentTarget) {
           try {
             const res = await fetch(`/api/messages/conversation/${currentTarget.id}`, {
-              headers: { 'Authorization': `Bearer ${token}` }
             })
             if (res.ok) {
               const freshMsgs = await res.json()
@@ -1396,7 +1352,6 @@ export default function StudentDashboard() {
         }
         try {
           const contactRes = await fetch('/api/messages/contacts', {
-            headers: { 'Authorization': `Bearer ${token}` }
           })
           if (contactRes.ok) {
             const updatedContacts = await contactRes.json()
@@ -1417,10 +1372,8 @@ export default function StudentDashboard() {
   // --- CLASSROOM STREAM (POSTS & COMMENTS) HANDLERS ---
   const fetchClassPosts = async (classId) => {
     setStreamLoading(true)
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/class/${classId}/posts`, {
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         setClassPosts(await res.json())
@@ -1435,13 +1388,11 @@ export default function StudentDashboard() {
   const handleCreatePost = async (e) => {
     e.preventDefault()
     if (!postContent.trim() || !selectedClass) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/class/${selectedClass.id}/posts`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ content: postContent.trim() })
       })
@@ -1457,13 +1408,11 @@ export default function StudentDashboard() {
   const handleAddComment = async (postId) => {
     const text = (commentInputs[postId] || '').trim()
     if (!text) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/posts/${postId}/comments`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({ content: text })
       })
@@ -1478,11 +1427,9 @@ export default function StudentDashboard() {
 
   const handleDeletePost = async (postId) => {
     if (!confirm('Are you sure you want to delete this post?')) return
-    const token = localStorage.getItem('malsec_token')
     try {
       const res = await fetch(`/api/community/posts/${postId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
       })
       if (res.ok) {
         fetchClassPosts(selectedClass.id)
@@ -2986,6 +2933,7 @@ export default function StudentDashboard() {
                       const isDocx = ext === 'docx'
                       const isImg = ['png', 'jpg', 'jpeg'].includes(ext)
                       const canPreview = isPdf || isDocx || isCode || isImg
+                      const fileUrl = `/api/submissions/file?path=${encodeURIComponent(item.filepath)}`
 
                       return (
                         <div
@@ -3098,6 +3046,8 @@ export default function StudentDashboard() {
                                 )}
                                 <button
                                   type="button" onClick={() => handleDownloadFile(att)}
+                                <a
+                                  href={`/api/submissions/file?path=${encodeURIComponent(att.filepath)}&download=true`}
                                   className="btn btn-secondary"
                                   style={{ padding: '3px 8px', fontSize: '11px' }}
                                 >
@@ -3326,6 +3276,10 @@ export default function StudentDashboard() {
                                     )}
                                     <button
                                       type="button" onClick={() => handleDownloadFile(att)}
+                                    <a 
+                                      href={`/api/submissions/file?path=${encodeURIComponent(att.filepath)}`}
+                                      target="_blank"
+                                      rel="noreferrer"
                                       style={{ color: 'var(--neon-cyan)', textDecoration: 'underline', fontWeight: '500', wordBreak: 'break-all' }}
                                     >
                                       {att.original_filename}
