@@ -168,8 +168,14 @@ Nginx uses `auth_request` to ask the backend whether the current VM lease is val
 the backend does not relay desktop traffic. The frontend image build checks for
 `--with-http_auth_request_module`.
 
-The workspace sends a heartbeat every 30 seconds. Access expires 90 seconds after
-the last accepted heartbeat. Leaving the workspace stops renewal; logout revokes
+The workspace sends a heartbeat every 30 seconds.
+`POST /api/labs/{lab_id}/vm-session` acquires VM access using the current JWT
+session and returns `lease` alongside `vms`; no
+separate acquire request or `X-VM-Lease` header is needed. Heartbeats send the
+returned `lease.generation` in the JSON body to reject renewal from an old workspace.
+
+Access expires 90 seconds after the last accepted heartbeat.
+Leaving the workspace stops renewal; logout revokes
 the LMS session immediately. The backend cleanup invalidates the Guacamole token
 to close existing tunnels, because `auth_request` only checks a new request or
 WebSocket handshake. If upstream cleanup fails, it retries and does not grant a

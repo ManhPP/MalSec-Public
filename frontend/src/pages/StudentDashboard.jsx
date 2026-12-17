@@ -452,18 +452,7 @@ export default function StudentDashboard() {
 
   useEffect(() => () => stopVmHeartbeat(), [])
 
-  const acquireVmLease = async (labId) => {
-    stopVmHeartbeat()
-    const revision = vmLeaseRevisionRef.current
-    const res = await fetch(`/api/labs/${labId}/vm-lease`, {
-      method: 'POST',
-    })
-    const data = await res.json()
-    if (!res.ok) throw new Error(data.detail || 'Could not acquire VM access')
-    if (vmWorkspaceLabIdRef.current !== labId || vmLeaseRevisionRef.current !== revision) {
-      throw new Error('The lab workspace has been closed or replaced')
-    }
-
+  const startVmHeartbeat = (labId, data) => {
     const lease = { labId, generation: data.generation, heartbeatPending: false }
     vmLeaseRef.current = lease
     updateVmLeaseExpiry(lease, data.expires_at)
@@ -493,7 +482,6 @@ export default function StudentDashboard() {
     return lease
   }
 
-  const getVmLeaseHeaders = () => ({ 'X-VM-Lease': vmLeaseRef.current?.generation || '' })
   const isCurrentVmLease = (lease) => vmLeaseRef.current === lease && vmWorkspaceLabIdRef.current === lease.labId
 
   const releaseVmLease = async (lease) => {
@@ -513,16 +501,15 @@ export default function StudentDashboard() {
 
   const fetchVmSession = async (labId) => {
     const requestId = ++vmRequestRef.current
+    stopVmHeartbeat()
+    const revision = vmLeaseRevisionRef.current
     setVmLoading(true)
     setVmError('')
     setVmSessions([])
     let lease
     try {
-      lease = await acquireVmLease(labId)
-      if (requestId !== vmRequestRef.current) return
       const res = await fetch(`/api/labs/${labId}/vm-session`, {
         method: 'POST',
-        headers: { 'X-VM-Lease': lease.generation }
       })
       
       const contentType = res.headers.get('content-type') || ''
@@ -537,6 +524,9 @@ export default function StudentDashboard() {
       }
 
       if (!res.ok) throw new Error(data.detail || 'Unable to create VM session')
+      if (requestId !== vmRequestRef.current || vmLeaseRevisionRef.current !== revision
+          || vmWorkspaceLabIdRef.current !== labId) return
+      lease = startVmHeartbeat(labId, data.lease)
       if (!Array.isArray(data.vms) || !data.vms.length) throw new Error('No VM sessions returned')
       if (requestId !== vmRequestRef.current || !isCurrentVmLease(lease)) return
       setVmSessions(data.vms)
@@ -558,7 +548,6 @@ export default function StudentDashboard() {
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/vm-rollback?lab_vm_id=${activeLabVmId}`, {
         method: 'POST',
-        headers: { ...getVmLeaseHeaders() }
       })
       
       const contentType = res.headers.get('content-type') || ''
@@ -588,7 +577,6 @@ export default function StudentDashboard() {
     try {
       const res = await fetch(`/api/labs/${selectedLab.id}/vm-screenshot?lab_vm_id=${activeLabVmId}`, {
         method: 'POST',
-        headers: { ...getVmLeaseHeaders() }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not capture VM screenshot')
@@ -636,7 +624,6 @@ export default function StudentDashboard() {
     try {
       const res = await fetch(`/api/labs/${lab.id}/vm-exam-submit`, {
         method: 'POST',
-        headers: { ...getVmLeaseHeaders() }
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not submit exam from VM')
@@ -1129,7 +1116,6 @@ export default function StudentDashboard() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...getVmLeaseHeaders(),
           }
         })
         const data = await res.json()

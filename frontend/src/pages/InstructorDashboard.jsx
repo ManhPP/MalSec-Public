@@ -302,6 +302,10 @@ export default function InstructorDashboard() {
   const [previewVmLoading, setPreviewVmLoading] = useState(false)
   const [previewVmError, setPreviewVmError] = useState('')
   const [previewSessions, setPreviewSessions] = useState([])
+  const [previewLease, setPreviewLease] = useState(null)
+  const previewVmRequestRef = useRef(0)
+  const previewLabIdRef = useRef(null)
+  previewLabIdRef.current = showLabPreviewModal ? previewLabData?.id : null
   const [previewActiveId, setPreviewActiveId] = useState(null)
   const previewVmInfo = previewSessions.find(vm => vm.lab_vm_id === previewActiveId) || null
   const previewSubmissionVm = previewLabData?.is_exam_mode
@@ -312,6 +316,45 @@ export default function InstructorDashboard() {
   const previewDesktopRef = useRef(null)
   const [previewThumbnailContainer, setPreviewThumbnailContainer] = useState(null)
   const [previewScreenshotLoading, setPreviewScreenshotLoading] = useState(false)
+
+  useEffect(() => {
+    if (!showLabPreviewModal || !previewLease || previewLease.labId !== previewLabData?.id) return
+    let cancelled = false
+    let pending = false
+    let expiryTimer
+    const expire = (message) => {
+      if (cancelled) return
+      setPreviewLease(null)
+      setPreviewSessions([])
+      setPreviewVmError(message)
+    }
+    const updateExpiry = (expiresAt) => {
+      clearTimeout(expiryTimer)
+      expiryTimer = setTimeout(() => expire('VM access expired after 90 seconds without a heartbeat. Reconnect to continue.'),
+        Math.max(0, Date.parse(expiresAt) - Date.now()))
+    }
+    updateExpiry(previewLease.expires_at)
+    const timer = setInterval(async () => {
+      if (pending) return
+      pending = true
+      try {
+        const response = await fetch(`/api/labs/${previewLease.labId}/vm-heartbeat`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ generation: previewLease.generation }),
+          signal: AbortSignal.timeout(10000)
+        })
+        const data = await response.json()
+        if (cancelled) return
+        if (response.ok) updateExpiry(data.expires_at)
+        else if ([401, 403, 409].includes(response.status)) expire(data.detail || 'VM access was revoked')
+      } catch (err) {
+        // Lỗi mạng không gia hạn quyền ở phía client.
+      } finally {
+        pending = false
+      }
+    }, 30000)
+    return () => { cancelled = true; clearInterval(timer); clearTimeout(expiryTimer) }
+  }, [showLabPreviewModal, previewLease, previewLabData?.id])
 
   const openLabPreview = async (lab) => {
     setPreviewLabData(lab)
@@ -328,6 +371,8 @@ export default function InstructorDashboard() {
   }
 
   const launchPreviewVmSession = async (labId) => {
+    const requestId = ++previewVmRequestRef.current
+    setPreviewLease(null)
     setPreviewVmLoading(true)
     setPreviewVmError('')
     setPreviewSessions([])
@@ -346,13 +391,15 @@ export default function InstructorDashboard() {
         }
       }
       if (!res.ok) throw new Error(data.detail || 'Failed to establish instructor preview VM session')
+      if (requestId !== previewVmRequestRef.current || previewLabIdRef.current !== labId) return
       if (!Array.isArray(data.vms) || !data.vms.length) throw new Error('No VM sessions returned')
+      setPreviewLease({ ...data.lease, labId })
       setPreviewSessions(data.vms)
       setPreviewActiveId(current => data.vms.some(vm => vm.lab_vm_id === current) ? current : data.vms[0].lab_vm_id)
     } catch (err) {
-      setPreviewVmError(err.message)
+      if (requestId === previewVmRequestRef.current) setPreviewVmError(err.message)
     } finally {
-      setPreviewVmLoading(false)
+      if (requestId === previewVmRequestRef.current) setPreviewVmLoading(false)
     }
   }
 

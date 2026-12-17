@@ -4,7 +4,7 @@ import shutil
 import zipfile
 import uuid
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File, Query, Form, Header
+from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File, Query, Form
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Dict, Any, Optional
 from app.database import get_db
@@ -886,18 +886,6 @@ def get_available_vm_tool_files(
         logger.exception("get_available_vm_tool_files failed | ReqID: %s", current_request_id())
         raise HTTPException(status_code=500, detail="Không thể lấy danh sách tệp công cụ.")
 
-@router.post("/{lab_id}/vm-lease")
-def acquire_vm_lease(
-    lab_id: int,
-    current_session: UserSession = Depends(get_current_session),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_any_user)
-):
-    """Cấp quyền sử dụng VM cho phiên đăng nhập hiện tại."""
-    from app.services.session_service import acquire_lease
-    return acquire_lease(db, current_user, current_session.id, lab_id)
-
-
 @router.post("/{lab_id}/vm-heartbeat")
 def vm_heartbeat(
     lab_id: int,
@@ -929,23 +917,24 @@ def release_vm_lease(
 def require_vm_access(
     lab_id: int,
     current_session: UserSession = Depends(get_current_session),
-    x_vm_lease: str = Header(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_user)
 ) -> UserSession:
     from app.services.session_service import require_lease
-    return require_lease(db, current_user, current_session.id, lab_id, x_vm_lease)
+    return require_lease(db, current_user, current_session.id, lab_id, current_session.vm_generation)
 
 
 @router.post("/{lab_id}/vm-session")
 def get_or_create_vm_session(
     lab_id: int,
-    current_session: UserSession = Depends(require_vm_access),
+    current_session: UserSession = Depends(get_current_session),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_user)
 ):
     """API Sinh máy ảo cho sinh viên và trả về URL nhúng Apache Guacamole (HMAC)"""
-    lease_generation = current_session.vm_generation
+    from app.services.session_service import acquire_lease
+    lease = acquire_lease(db, current_user, current_session.id, lab_id)
+    lease_generation = lease["generation"]
     from app.services.vm_service import VMProvisionError, provision_student_vm, generate_guacamole_auth_json_urls
     lab = db.query(Lab).filter(Lab.id == lab_id).first()
     if not lab:
@@ -1016,7 +1005,7 @@ def get_or_create_vm_session(
     for session in sessions:
         session["guacamole_url"] = public_urls[session["lab_vm_id"]]
         session["guacamole_auth"] = auth
-    result = {"status": "ready", "vms": sessions}
+    result = {"status": "ready", "vms": sessions, "lease": lease}
     return result
 
 def _require_student_lab_membership(db: Session, lab: Lab, current_user: User) -> None:
