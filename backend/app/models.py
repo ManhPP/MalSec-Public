@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Table, Float, text
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Table, Float, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 from sqlalchemy.dialects.postgresql import JSONB
 from datetime import datetime
@@ -143,6 +143,22 @@ class LabVM(Base):
     vm_drive_files = Column(JSONB, nullable=False, server_default='[]')
 
     lab = relationship('Lab', backref='vms')
+
+
+class StudentVMIP(Base):
+    """Stable IP assigned to one student's concrete VM instance."""
+    __tablename__ = 'student_vm_ips'
+    __table_args__ = (
+        UniqueConstraint('student_id', 'lab_id', 'lab_vm_id', name='uq_student_vm_ips_owner'),
+    )
+
+    vmid = Column(Integer, primary_key=True)
+    student_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    lab_id = Column(Integer, ForeignKey('labs.id', ondelete='CASCADE'), nullable=False, index=True)
+    lab_vm_id = Column(Integer, ForeignKey('lab_vms.id', ondelete='CASCADE'), nullable=False, index=True)
+    ip_address = Column(String(45), nullable=False, unique=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
 
 
 class Submission(Base):

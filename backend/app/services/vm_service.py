@@ -365,6 +365,120 @@ def _wait_for_guest_vlan_ip(proxmox: 'ProxmoxAPI', node: str, vmid: int) -> str:
     )
 
 
+def _get_or_create_vm_ip_binding(
+    vmid: int, student_username: str, lab_id: int, lab_vm_id: int, detected_ip: str
+) -> str:
+    """Persist the first trusted IP and return the stable IP for later sessions."""
+    from app.database import SessionLocal
+    from app.models import StudentVMIP, User
+
+    with SessionLocal() as db:
+        student = db.query(User).filter(User.username == student_username).first()
+        if student is None:
+            raise VMProvisionError("Student account does not exist for VM IP binding")
+
+        binding = db.query(StudentVMIP).filter(StudentVMIP.vmid == vmid).first()
+        if binding is None:
+            binding = db.query(StudentVMIP).filter(
+                StudentVMIP.student_id == student.id,
+                StudentVMIP.lab_id == lab_id,
+                StudentVMIP.lab_vm_id == lab_vm_id,
+            ).first()
+
+        if binding is None:
+            binding = StudentVMIP(
+                vmid=vmid,
+                student_id=student.id,
+                lab_id=lab_id,
+                lab_vm_id=lab_vm_id,
+                ip_address=detected_ip,
+            )
+            db.add(binding)
+            db.commit()
+            logger.info(
+                "[VM_IP_BINDING] CREATED | User: %s | LabID: %s | LabVMID: %s | VMID: %s | IP: %s",
+                student_username, lab_id, lab_vm_id, vmid, detected_ip,
+            )
+            return detected_ip
+
+        if (
+            binding.vmid != vmid
+            or binding.student_id != student.id
+            or binding.lab_id != lab_id
+            or binding.lab_vm_id != lab_vm_id
+        ):
+            raise VMProvisionError("VM IP binding does not match the VM owner")
+        return binding.ip_address
+
+
+def _restore_guest_ip(
+    proxmox: 'ProxmoxAPI', node: str, vmid: int, current_ip: str,
+    expected_ip: str, protocol: str,
+) -> None:
+    """Ask QEMU Guest Agent to restore the address while preserving interface settings."""
+    if ipaddress.ip_address(expected_ip) not in settings.LAB_NETWORK:
+        raise VMProvisionError("Stored VM IP is outside the lab network")
+
+    if protocol.lower() == "rdp":
+        ps_script = f"""
+$ErrorActionPreference = 'Stop'
+$current = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -eq '{current_ip}' }} | Select-Object -First 1
+if (-not $current) {{ throw 'Current lab address was not found' }}
+$ifIndex = $current.InterfaceIndex
+$prefix = $current.PrefixLength
+$gateway = Get-NetRoute -InterfaceIndex $ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop
+Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -ne '127.0.0.1' }} | Remove-NetIPAddress -Confirm:$false
+if ($gateway) {{
+    New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress '{expected_ip}' -PrefixLength $prefix -DefaultGateway $gateway | Out-Null
+}} else {{
+    New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress '{expected_ip}' -PrefixLength $prefix | Out-Null
+}}
+"""
+        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+    elif protocol.lower() == "ssh":
+        prefix = settings.LAB_NETWORK.prefixlen
+        script = (
+            f"iface=$(ip -o -4 addr show | awk '$4 ~ /^{re.escape(current_ip)}\\// {{print $2; exit}}'); "
+            "[ -n \"$iface\" ] || exit 1; "
+            "ip -4 addr flush dev \"$iface\" scope global; "
+            f"ip -4 addr add {expected_ip}/{prefix} dev \"$iface\""
+        )
+        command = ["sh", "-c", script]
+    else:
+        raise VMProvisionError(f"Cannot restore IP automatically for protocol {protocol}")
+
+    try:
+        proxmox.nodes(node).qemu(vmid).agent("exec").post(command=command)
+    except Exception as exc:
+        raise VMProvisionError(f"Could not request IP restore for VM {vmid}: {exc}") from exc
+
+
+def _wait_for_expected_guest_ip(
+    proxmox: 'ProxmoxAPI', node: str, vmid: int, expected_ip: str
+) -> str:
+    deadline = time.monotonic() + settings.VM_AGENT_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if _get_guest_vlan_ip(proxmox, node, vmid) == expected_ip:
+            return expected_ip
+        time.sleep(2)
+    raise VMProvisionError(f"VM {vmid} did not restore its assigned IP within the timeout")
+
+
+def _delete_vm_ip_bindings(vmids: List[int]) -> None:
+    """Delete mappings only after Proxmox confirms that the VMs are gone."""
+    if not vmids:
+        return
+    from app.database import SessionLocal
+    from app.models import StudentVMIP
+
+    with SessionLocal() as db:
+        db.query(StudentVMIP).filter(StudentVMIP.vmid.in_(set(vmids))).delete(
+            synchronize_session=False
+        )
+        db.commit()
+
+
 def _net0_with_unique_mac(source_net0: str) -> str:
     """Preserve model/bridge/VLAN settings while assigning a unique local MAC."""
     parts = source_net0.split(",")
@@ -469,6 +583,7 @@ def _delete_student_group(group: Dict[str, Any]) -> List[Dict[str, Any]]:
             raise VMProvisionError(f"Group member {vmid} does not match its lab ownership")
     task = proxmox.cluster.qemu.groups(group["id"]).delete(recursive=1)
     _wait_for_pve_task(proxmox, "gateway", task, f"deleting group {group['name']}")
+    _delete_vm_ip_bindings([int(member["vmid"]) for member in members])
     return members
 
 
@@ -631,7 +746,23 @@ def provision_student_vm(
                     print(f"[+] Starting VM {new_vmid}...", flush=True)
                     start_upid = proxmox.nodes(node).qemu(new_vmid).status.start.post()
                     _wait_for_pve_task(proxmox, node, start_upid, f"starting VM {new_vmid}")
-                ip_address = _wait_for_guest_vlan_ip(proxmox, node, new_vmid)
+                detected_ip = _wait_for_guest_vlan_ip(proxmox, node, new_vmid)
+                assigned_ip = _get_or_create_vm_ip_binding(
+                    new_vmid, student_username, lab_id, config["lab_vm_id"], detected_ip
+                )
+                if detected_ip != assigned_ip:
+                    logger.warning(
+                        "[VM_IP_BINDING] MISMATCH | User: %s | VMID: %s | Current: %s | Expected: %s",
+                        student_username, new_vmid, detected_ip, assigned_ip,
+                    )
+                    _restore_guest_ip(
+                        proxmox, node, new_vmid, detected_ip, assigned_ip, protocol
+                    )
+                    ip_address = _wait_for_expected_guest_ip(
+                        proxmox, node, new_vmid, assigned_ip
+                    )
+                else:
+                    ip_address = assigned_ip
                 if not is_already_running:
                     if settings.VM_VERIFY_CONNECTION:
                         _wait_for_connection(ip_address, new_vmid, protocol, port)
@@ -884,6 +1015,7 @@ def rollback_student_vm(student_username: str, lab_id: int, lab_vm_id: int, is_e
                     print(f"[+] Destroying VM {target_vmid} for rollback...", flush=True)
                     destroy_upid = target.delete(purge=1)
                     _wait_for_pve_task(proxmox, node, destroy_upid, f"destroying VM {target_vmid}")
+                    _delete_vm_ip_bindings([target_vmid])
                     logger.info(f"[VM_ORCHESTRATION] ROLLBACK | User: {student_username} | LabID: {lab_id} | Purged VMID: {target_vmid}")
                     print(f"[+] VM {target_vmid} purged successfully from Proxmox!", flush=True)
                 except Exception as single_err:
@@ -1079,6 +1211,7 @@ def control_student_vm(
 
             destroy_upid = proxmox.nodes(node).qemu(vmid).delete(purge=1)
             _wait_for_pve_task(proxmox, node, destroy_upid, f"purging VM {vmid}")
+            _delete_vm_ip_bindings([vmid])
 
             msg = f"Đã xóa hoàn toàn máy ảo sinh viên {vmid} khỏi Proxmox cluster"
             logger.info(f"[VM_ORCHESTRATION] CONTROL | Action: PURGE | VMID: {vmid}")

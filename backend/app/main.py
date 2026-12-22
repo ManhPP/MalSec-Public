@@ -48,6 +48,21 @@ for i in range(5):
             """))
             conn.execute(text("ALTER TABLE classes ADD COLUMN IF NOT EXISTS semester VARCHAR DEFAULT 'unknown';"))
             conn.execute(text("ALTER TABLE lab_vms ADD COLUMN IF NOT EXISTS is_exam_submission_vm BOOLEAN NOT NULL DEFAULT FALSE;"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS student_vm_ips (
+                    vmid INTEGER PRIMARY KEY,
+                    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    lab_id INTEGER NOT NULL REFERENCES labs(id) ON DELETE CASCADE,
+                    lab_vm_id INTEGER NOT NULL REFERENCES lab_vms(id) ON DELETE CASCADE,
+                    ip_address VARCHAR(45) NOT NULL UNIQUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT uq_student_vm_ips_owner UNIQUE (student_id, lab_id, lab_vm_id)
+                );
+                CREATE INDEX IF NOT EXISTS ix_student_vm_ips_student_id ON student_vm_ips (student_id);
+                CREATE INDEX IF NOT EXISTS ix_student_vm_ips_lab_id ON student_vm_ips (lab_id);
+                CREATE INDEX IF NOT EXISTS ix_student_vm_ips_lab_vm_id ON student_vm_ips (lab_vm_id);
+            """))
             conn.execute(text("ALTER TABLE classes ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE;"))
             conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS result VARCHAR DEFAULT 'success';"))
             conn.execute(text("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS correlation_id VARCHAR;"))
