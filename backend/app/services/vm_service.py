@@ -351,6 +351,38 @@ def _get_guest_vlan_ip(proxmox: 'ProxmoxAPI', node: str, vmid: int) -> str | Non
     return None
 
 
+def _get_guest_fallback_ipv4(
+    proxmox: 'ProxmoxAPI', node: str, vmid: int
+) -> str | None:
+    """Return a non-loopback IPv4 used only to locate the guest interface."""
+    try:
+        interfaces = (
+            proxmox.nodes(node)
+            .qemu(vmid)
+            .agent("network-get-interfaces")
+            .get()
+        )
+    except Exception:
+        return None
+
+    fallback = None
+    for interface in interfaces.get("result", []):
+        if interface.get("name") == "lo":
+            continue
+        for ip_info in interface.get("ip-addresses", []):
+            ip = ip_info.get("ip-address")
+            try:
+                candidate = ipaddress.ip_address(ip)
+            except (TypeError, ValueError):
+                continue
+            if candidate.version != 4 or candidate.is_loopback or candidate.is_unspecified:
+                continue
+            if candidate.is_link_local:
+                return str(candidate)
+            fallback = fallback or str(candidate)
+    return fallback
+
+
 def _wait_for_guest_vlan_ip(proxmox: 'ProxmoxAPI', node: str, vmid: int) -> str:
     """Wait for QEMU Guest Agent to report the VM's unique VLAN 30 address."""
     deadline = time.monotonic() + settings.VM_AGENT_TIMEOUT_SECONDS
@@ -411,6 +443,30 @@ def _get_or_create_vm_ip_binding(
         return binding.ip_address
 
 
+def _get_vm_ip_binding(
+    vmid: int, student_username: str, lab_id: int, lab_vm_id: int
+) -> str | None:
+    """Return the persisted address after verifying that it belongs to this VM owner."""
+    from app.database import SessionLocal
+    from app.models import StudentVMIP, User
+
+    with SessionLocal() as db:
+        student = db.query(User).filter(User.username == student_username).first()
+        if student is None:
+            raise VMProvisionError("Student account does not exist for VM IP binding")
+
+        binding = db.query(StudentVMIP).filter(StudentVMIP.vmid == vmid).first()
+        if binding is None:
+            return None
+        if (
+            binding.student_id != student.id
+            or binding.lab_id != lab_id
+            or binding.lab_vm_id != lab_vm_id
+        ):
+            raise VMProvisionError("VM IP binding does not match the VM owner")
+        return binding.ip_address
+
+
 def _restore_guest_ip(
     proxmox: 'ProxmoxAPI', node: str, vmid: int, current_ip: str,
     expected_ip: str, protocol: str,
@@ -420,18 +476,21 @@ def _restore_guest_ip(
         raise VMProvisionError("Stored VM IP is outside the lab network")
 
     if protocol.lower() == "rdp":
+        prefix = settings.LAB_NETWORK.prefixlen
+        default_gateway = str(next(settings.LAB_NETWORK.hosts()))
         ps_script = f"""
 $ErrorActionPreference = 'Stop'
 $current = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -eq '{current_ip}' }} | Select-Object -First 1
-if (-not $current) {{ throw 'Current lab address was not found' }}
+if (-not $current) {{ throw 'Current guest address was not found' }}
 $ifIndex = $current.InterfaceIndex
-$prefix = $current.PrefixLength
 $gateway = Get-NetRoute -InterfaceIndex $ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop
+if (-not $gateway) {{ $gateway = '{default_gateway}' }}
+Get-NetRoute -InterfaceIndex $ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
 Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -ne '127.0.0.1' }} | Remove-NetIPAddress -Confirm:$false
 if ($gateway) {{
-    New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress '{expected_ip}' -PrefixLength $prefix -DefaultGateway $gateway | Out-Null
+    New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress '{expected_ip}' -PrefixLength {prefix} -DefaultGateway $gateway | Out-Null
 }} else {{
-    New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress '{expected_ip}' -PrefixLength $prefix | Out-Null
+    New-NetIPAddress -InterfaceIndex $ifIndex -IPAddress '{expected_ip}' -PrefixLength {prefix} | Out-Null
 }}
 """
         encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
@@ -746,17 +805,30 @@ def provision_student_vm(
                     print(f"[+] Starting VM {new_vmid}...", flush=True)
                     start_upid = proxmox.nodes(node).qemu(new_vmid).status.start.post()
                     _wait_for_pve_task(proxmox, node, start_upid, f"starting VM {new_vmid}")
-                detected_ip = _wait_for_guest_vlan_ip(proxmox, node, new_vmid)
-                assigned_ip = _get_or_create_vm_ip_binding(
-                    new_vmid, student_username, lab_id, config["lab_vm_id"], detected_ip
+                assigned_ip = _get_vm_ip_binding(
+                    new_vmid, student_username, lab_id, config["lab_vm_id"]
                 )
+                if assigned_ip is None:
+                    detected_ip = _wait_for_guest_vlan_ip(proxmox, node, new_vmid)
+                    assigned_ip = _get_or_create_vm_ip_binding(
+                        new_vmid, student_username, lab_id, config["lab_vm_id"], detected_ip
+                    )
+                else:
+                    detected_ip = _get_guest_vlan_ip(proxmox, node, new_vmid)
                 if detected_ip != assigned_ip:
+                    current_ip = detected_ip or _get_guest_fallback_ipv4(
+                        proxmox, node, new_vmid
+                    )
+                    if current_ip is None:
+                        raise VMProvisionError(
+                            f"VM {new_vmid} did not report an IPv4 address for IP restore"
+                        )
                     logger.warning(
                         "[VM_IP_BINDING] MISMATCH | User: %s | VMID: %s | Current: %s | Expected: %s",
-                        student_username, new_vmid, detected_ip, assigned_ip,
+                        student_username, new_vmid, current_ip, assigned_ip,
                     )
                     _restore_guest_ip(
-                        proxmox, node, new_vmid, detected_ip, assigned_ip, protocol
+                        proxmox, node, new_vmid, current_ip, assigned_ip, protocol
                     )
                     ip_address = _wait_for_expected_guest_ip(
                         proxmox, node, new_vmid, assigned_ip
