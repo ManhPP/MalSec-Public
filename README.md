@@ -174,6 +174,13 @@ session and returns `lease` alongside `vms`; no
 separate acquire request or `X-VM-Lease` header is needed. Heartbeats send the
 returned `lease.generation` in the JSON body to reject renewal from an old workspace.
 
+During initialization, the JWT session reserves VM access for at most
+`VM_CLONE_TIMEOUT_SECONDS` (900 seconds in the example), capped by the login
+session expiry. The provisioning client's HTTP timeout uses the same setting.
+Once Guacamole authentication succeeds, the lease starts its normal 90-second
+window and the response includes that updated expiry. Initialization failures
+release the reservation; invalid lab configuration is rejected before reserving.
+
 Access expires 90 seconds after the last accepted heartbeat.
 Leaving the workspace stops renewal; logout revokes
 the LMS session immediately. The backend cleanup invalidates the Guacamole token

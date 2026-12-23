@@ -932,26 +932,9 @@ def get_or_create_vm_session(
     current_user: User = Depends(require_any_user)
 ):
     """API Sinh máy ảo cho sinh viên và trả về URL nhúng Apache Guacamole (HMAC)"""
-    from app.services.session_service import acquire_lease
-    lease = acquire_lease(db, current_user, current_session.id, lab_id)
-    lease_generation = lease["generation"]
+    from app.services.session_service import check_lab, acquire_lease, bind_guacamole, release_lease
     from app.services.vm_service import VMProvisionError, provision_student_vm, generate_guacamole_auth_json_urls
-    lab = db.query(Lab).filter(Lab.id == lab_id).first()
-    if not lab:
-        raise HTTPException(status_code=404, detail="Không tìm thấy bài lab")
-
-    if current_user.role == "student":
-        belongs = db.query(Class).filter(
-            Class.id == lab.class_id,
-            Class.users.any(id=current_user.id),
-        ).first()
-        if not belongs:
-            raise HTTPException(status_code=403, detail="Bạn không thuộc lớp học phần chứa bài lab này")
-        if belongs.is_blocked:
-            raise HTTPException(status_code=403, detail="Lớp học phần chứa bài lab này đang bị chặn")
-
-    if not lab.enable_vm:
-        raise HTTPException(status_code=400, detail="Bài lab này không yêu cầu máy ảo thực hành")
+    lab = check_lab(db, current_user, lab_id)
     definitions = sorted(lab.vms, key=lambda item: item.id)
     if not definitions:
         raise HTTPException(status_code=400, detail="Lab chưa cấu hình máy ảo")
@@ -971,12 +954,14 @@ def get_or_create_vm_session(
             is_linked_clone=configuration.is_linked_clone, iso_filename=iso_filename,
             cpu_cores=configuration.cpu_cores, ram_mb=configuration.ram_mb,
             is_exam_submission_vm=configuration.is_exam_submission_vm))
+    lease = acquire_lease(db, current_user, current_session.id, lab_id)
+    lease_generation = lease["generation"]
     try:
         provisioned = provision_student_vm(
             student_username=current_user.username, lab_id=lab.id,
             vm_configs=vm_configs, is_exam_mode=getattr(lab, "is_exam_mode", False))
     except VMProvisionError as exc:
-        from app.services.session_service import release_lease
+        db.rollback()
         release_lease(db, current_user.id, current_session.id, lease_generation)
         logger.exception("get_or_create_vm_session failed | ReqID: %s", current_request_id())
         raise HTTPException(status_code=502, detail="Không thể khởi tạo phiên máy ảo. Vui lòng thử lại.") from exc
@@ -988,20 +973,20 @@ def get_or_create_vm_session(
             "lab_vm_id": configuration.id, "vmid": vmid, "ip_address": ip_address,
             "template_vmid": configuration.template_vmid,
             "protocol": configuration.vm_protocol, "port": configuration.vm_port})
-    urls = generate_guacamole_auth_json_urls(
-        student_username=current_user.username,
-        vms=[dict(session, username=configuration.vm_username, password=configuration.vm_password)
-             for configuration, session in zip(definitions, sessions)],
-        disable_vm_copy=getattr(lab, "disable_vm_copy", False),
-        disable_vm_paste=getattr(lab, "disable_vm_paste", False),
-        is_exam_mode=getattr(lab, "is_exam_mode", False))
-    from app.services.session_service import bind_guacamole, release_lease
     try:
+        urls = generate_guacamole_auth_json_urls(
+            student_username=current_user.username,
+            vms=[dict(session, username=configuration.vm_username, password=configuration.vm_password)
+                 for configuration, session in zip(definitions, sessions)],
+            disable_vm_copy=getattr(lab, "disable_vm_copy", False),
+            disable_vm_paste=getattr(lab, "disable_vm_paste", False),
+            is_exam_mode=getattr(lab, "is_exam_mode", False))
         auth, public_urls = bind_guacamole(db, current_user, current_session.id, lab_id, lease_generation, urls)
     except Exception:
         db.rollback()
         release_lease(db, current_user.id, current_session.id, lease_generation)
         raise
+    lease["expires_at"] = current_session.vm_lease_expires_at.isoformat() + "Z"
     for session in sessions:
         session["guacamole_url"] = public_urls[session["lab_vm_id"]]
         session["guacamole_auth"] = auth

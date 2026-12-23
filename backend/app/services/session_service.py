@@ -121,7 +121,9 @@ def acquire_lease(db: Session, user: User, session_id: str, lab_id: int):
     # Request từ lần mở trước không được gia hạn hoặc giải phóng quyền mới.
     session.vm_generation = secrets.token_hex(16)
     session.vm_lab_id = lab_id
-    session.vm_lease_expires_at = min(session.expires_at, datetime.utcnow() + timedelta(seconds=LEASE_SECONDS))
+    # Giữ quyền trong lúc khởi tạo; chưa có Guacamole để frontend gửi heartbeat.
+    session.vm_lease_expires_at = min(
+        session.expires_at, datetime.utcnow() + timedelta(seconds=settings.VM_CLONE_TIMEOUT_SECONDS))
     db.commit()
     return {
         "generation": session.vm_generation,
@@ -179,6 +181,8 @@ def bind_guacamole(db: Session, user: User, session_id: str, lab_id: int, genera
         raise HTTPException(status_code=502, detail="Không thể xác thực phiên Guacamole")
     session.guac_auth = _get_guacamole_cipher().encrypt(json.dumps(auth).encode()).decode()
     session.guac_token_hash = token_hash(auth["authToken"])
+    # VM đã sẵn sàng: từ đây cần heartbeat 30 giây, hết quyền sau 90 giây.
+    session.vm_lease_expires_at = min(session.expires_at, datetime.utcnow() + timedelta(seconds=LEASE_SECONDS))
     db.commit()
     # No encrypted JSON credentials leave the backend. Old tickets cannot mint new sessions.
     public_urls = {

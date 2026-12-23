@@ -50,7 +50,7 @@ def _get_provision_lock(student_username: str, lab_id: int) -> threading.Lock:
         return _provision_locks[(student_username, lab_id)]
 
 
-def get_pve_client() -> Optional['ProxmoxAPI']:
+def get_pve_client(timeout: int = 60) -> Optional['ProxmoxAPI']:
     """Khởi tạo kết nối Proxmox API qua thư viện proxmoxer"""
     try:
         from proxmoxer import ProxmoxAPI
@@ -61,7 +61,7 @@ def get_pve_client() -> Optional['ProxmoxAPI']:
             token_name=settings.PVE_TOKEN_NAME,
             token_value=settings.PVE_TOKEN_VALUE,
             verify_ssl=False,
-            timeout=60,
+            timeout=timeout,
         )
         # proxmoxer hardcode https, chỉ cần đổi tiền tố sang http là chạy được với Gateway
         client._store["base_url"] = client._store["base_url"].replace("https://", "http://", 1)
@@ -656,7 +656,7 @@ def provision_student_vm(
     Reuse/create the student's group, then apply the old provision flow per VM.
     Return (IP, VMID) pairs in configuration order, including one-machine groups.
     """
-    proxmox = get_pve_client()
+    proxmox = get_pve_client(timeout=settings.VM_CLONE_TIMEOUT_SECONDS)
     if not proxmox:
         raise VMProvisionError("Cannot connect to the Proxmox API")
     results: List[Tuple[str, int]] = []
